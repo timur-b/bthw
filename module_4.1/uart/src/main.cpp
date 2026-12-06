@@ -2,12 +2,18 @@
 #include <cstdio>
 #include <cerrno>
 
+static constexpr uint32_t BUTTON_DEBOUNCE_MS = 20U;
+
+
 static UART_HandleTypeDef huart1;
 static UART_HandleTypeDef huart2;
 
 static uint8_t rxByteUart1 = 0;
 
-static constexpr uint32_t BUTTON_DEBOUNCE_MS = 20U;
+static volatile uint32_t uart1ErrorFlags = 0;
+static volatile uint32_t uart1ErrorCount = 0;
+
+static volatile bool uart1RxRestartPending = false;
 
 static volatile uint32_t buttonEdgeCount = 0;
 static volatile uint32_t buttonLastEdgeTick = 0;
@@ -78,13 +84,35 @@ extern "C" void USART1_IRQHandler(void) {
 }
 
 extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
-    if (huart->Instance == USART1) {
-        if (rxByteUart1 == 't') {
-            HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
-        }
-
-        HAL_UART_Receive_IT(huart, &rxByteUart1, 1);
+    if (huart->Instance != USART1) {
+        return;
     }
+
+    if (HAL_UART_GetError(huart) != HAL_UART_ERROR_NONE) {
+        uart1RxRestartPending = true;
+        return;
+    }
+
+    if (rxByteUart1 == 't') {
+        HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+    }
+
+    if (HAL_UART_Receive_IT(huart, &rxByteUart1, 1) != HAL_OK) {
+        uart1RxRestartPending = true;
+    }
+}
+
+extern "C" void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+    if (huart->Instance != USART1) {
+        return;
+    }
+
+    const uint32_t error = HAL_UART_GetError(huart);
+
+    uart1ErrorFlags |= error;
+    uart1ErrorCount++;
+
+    uart1RxRestartPending = true;
 }
 
 static void Error_Handler() {
@@ -188,6 +216,55 @@ static void UART2_Init() {
     }
 }
 
+static void UART1_Process()
+{
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    const uint32_t errors = uart1ErrorFlags;
+    const uint32_t errorCount = uart1ErrorCount;
+    const bool restart = uart1RxRestartPending;
+
+    uart1ErrorFlags = 0;
+    uart1RxRestartPending = false;
+
+    __set_PRIMASK(primask);
+
+    if (restart) {
+        if (huart1.RxState == HAL_UART_STATE_READY) {
+            if (HAL_UART_Receive_IT(
+                    &huart1, &rxByteUart1, 1) == HAL_OK) {
+                printf("UART1: RX restarted\r\n");
+            }
+            else {
+                uart1RxRestartPending = true;
+            }
+        }
+    }
+
+    if (errors != HAL_UART_ERROR_NONE) {
+        printf("UART1: error=0x%08lX, count=%lu\r\n",
+               static_cast<unsigned long>(errors),
+               static_cast<unsigned long>(errorCount));
+
+        if (errors & HAL_UART_ERROR_PE) {
+            printf("UART1: Parity Error\r\n");
+        }
+
+        if (errors & HAL_UART_ERROR_FE) {
+            printf("UART1: Framing Error\r\n");
+        }
+
+        if (errors & HAL_UART_ERROR_NE) {
+            printf("UART1: Noise Error\r\n");
+        }
+
+        if (errors & HAL_UART_ERROR_ORE) {
+            printf("UART1: Overrun Error\r\n");
+        }
+    }
+}
+
 int main() {
     HAL_Init();
     GPIO_Init();
@@ -198,6 +275,7 @@ int main() {
 
     while (true) {
         Button_Process();
+        UART1_Process();
         // __WFI();
     }
 }
