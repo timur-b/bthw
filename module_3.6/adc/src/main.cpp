@@ -1,11 +1,16 @@
 #include "stm32f4xx_hal.h"
 #include <cstdio>
+#include <cstring>
 
 static ADC_HandleTypeDef hadc1 = {};
 static UART_HandleTypeDef huart2 = {};
 
-constexpr uint16_t DARK_THRESHOLD  = 2200;
-constexpr uint16_t LIGHT_THRESHOLD = 2800;
+static constexpr uint16_t LIGHT_THRESHOLD = 2500;
+
+static constexpr uint16_t LED_PIN = GPIO_PIN_0;
+static GPIO_TypeDef* const LED_PORT = GPIOB;
+
+static constexpr uint32_t SAMPLE_INTERVAL_MS = 100;
 
 extern "C" void SysTick_Handler(void) {
     HAL_IncTick();
@@ -21,6 +26,7 @@ static void Error_Handler() {
 
 static void GPIO_Init() {
     __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
 
     GPIO_InitTypeDef gpio = {};
 
@@ -38,7 +44,18 @@ static void GPIO_Init() {
     gpio.Speed = GPIO_SPEED_FREQ_HIGH;
     gpio.Alternate = GPIO_AF7_USART2;
 
-    HAL_GPIO_Init(GPIOA, &gpio);    
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    // PC13 — LED (Active Low)
+    HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
+
+    gpio.Pin = LED_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = 0;
+
+    HAL_GPIO_Init(LED_PORT, &gpio);
 }
 
 static void UART2_Init() {
@@ -56,6 +73,15 @@ static void UART2_Init() {
     if (HAL_UART_Init(&huart2) != HAL_OK) {
         Error_Handler();
     }
+}
+
+static void UART_Log(const char* message) {
+    HAL_UART_Transmit(
+        &huart2,
+        reinterpret_cast<const uint8_t*>(message),
+        static_cast<uint16_t>(std::strlen(message)),
+        100
+    );
 }
 
 static void ADC1_Init() {
@@ -105,6 +131,33 @@ static bool ADC_Read(uint16_t& value) {
     return HAL_ADC_Stop(&hadc1) == HAL_OK;
 }
 
+static void LED_Set(bool enabled) {
+    HAL_GPIO_WritePin(
+        LED_PORT,
+        LED_PIN,
+        enabled ? GPIO_PIN_SET : GPIO_PIN_RESET
+    );
+}
+
+static void Light_Process(uint16_t adcValue) {
+    const bool isDark = adcValue < LIGHT_THRESHOLD;
+
+    LED_Set(isDark);
+
+    char buffer[80];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "ADC=%4u | Threshold=%4u | LED=%s\r\n",
+        static_cast<unsigned>(adcValue),
+        static_cast<unsigned>(LIGHT_THRESHOLD),
+        isDark ? "ON" : "OFF"
+    );
+
+    UART_Log(buffer);
+}
+
 int main() {
     HAL_Init();
 
@@ -112,46 +165,17 @@ int main() {
     UART2_Init();
     ADC1_Init();
 
-    char buffer[80];
+    UART_Log("\r\nStage 03 - Threshold Control\r\n");
 
     while (true) {
-        uint16_t rawValue = 0;
+        uint16_t adcValue = 0;
 
-        if (ADC_Read(rawValue)) {
-            const uint32_t voltageMv =
-                (static_cast<uint32_t>(rawValue)
-                 * 3300U) / 4095U;
-
-            const int length = snprintf(
-                buffer,
-                sizeof(buffer),
-                "[ADC] Raw: %4u | Voltage: %lu mV\r\n",
-                static_cast<unsigned>(rawValue),
-                static_cast<unsigned long>(voltageMv)
-            );
-
-            if (length > 0 &&
-                length < static_cast<int>(sizeof(buffer))) {
-
-                HAL_UART_Transmit(
-                    &huart2,
-                    reinterpret_cast<uint8_t*>(buffer),
-                    static_cast<uint16_t>(length),
-                    100
-                );
-            }
+        if (ADC_Read(adcValue)) {
+            Light_Process(adcValue);
         } else {
-            const char message[] =
-                "[ERROR] ADC conversion failed\r\n";
-
-            HAL_UART_Transmit(
-                &huart2,
-                reinterpret_cast<const uint8_t*>(message),
-                sizeof(message) - 1,
-                100
-            );
+            UART_Log("[ERROR] ADC conversion failed\r\n");
         }
 
-        HAL_Delay(500);
+        HAL_Delay(SAMPLE_INTERVAL_MS);
     }
 }
