@@ -5,7 +5,15 @@
 static ADC_HandleTypeDef hadc1 = {};
 static UART_HandleTypeDef huart2 = {};
 
-static constexpr uint16_t LIGHT_THRESHOLD = 2500;
+static constexpr uint16_t LIGHT_ON_THRESHOLD  = 2400;
+static constexpr uint16_t LIGHT_OFF_THRESHOLD = 2600;
+
+static_assert(
+    LIGHT_ON_THRESHOLD < LIGHT_OFF_THRESHOLD,
+    "Invalid hysteresis thresholds"
+);
+
+static bool lightEnabled = false;
 
 static constexpr uint16_t LED_PIN = GPIO_PIN_0;
 static GPIO_TypeDef* const LED_PORT = GPIOB;
@@ -159,23 +167,38 @@ static uint16_t SMA_Update(uint16_t value) {
     return static_cast<uint16_t>(smaSum / smaCount);
 }
 
+static bool Hysteresis_Update(uint16_t value) {
+    if (lightEnabled) {
+        if (value >= LIGHT_OFF_THRESHOLD) {
+            lightEnabled = false;
+        }
+    } else {
+        if (value <= LIGHT_ON_THRESHOLD) {
+            lightEnabled = true;
+        }
+    }
+
+    return lightEnabled;
+}
+
 static void Light_Process(uint16_t adcValue) {
     const uint16_t filteredValue = SMA_Update(adcValue);
 
-    const bool isDark = filteredValue < LIGHT_THRESHOLD;
+    const bool enabled = Hysteresis_Update(filteredValue);
 
-    LED_Set(isDark);
+    LED_Set(enabled);
 
-    char buffer[96];
+    char buffer[128];
 
     std::snprintf(
         buffer,
         sizeof(buffer),
-        "Raw=%4u | SMA=%4u | Threshold=%4u | LED=%s\r\n",
+        "Raw=%4u | SMA=%4u | ON=%4u | OFF=%4u | LED=%s\r\n",
         static_cast<unsigned>(adcValue),
         static_cast<unsigned>(filteredValue),
-        static_cast<unsigned>(LIGHT_THRESHOLD),
-        isDark ? "ON" : "OFF"
+        static_cast<unsigned>(LIGHT_ON_THRESHOLD),
+        static_cast<unsigned>(LIGHT_OFF_THRESHOLD),
+        enabled ? "ON" : "OFF"
     );
 
     UART_Log(buffer);
@@ -188,7 +211,7 @@ int main() {
     UART2_Init();
     ADC1_Init();
 
-    UART_Log("\r\nStage 04 - SMA Filtering\r\n");
+    UART_Log("\r\nStage 05 - SMA & Hysteresis Control\r\n");
 
     while (true) {
         uint16_t adcValue = 0;
