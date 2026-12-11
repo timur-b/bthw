@@ -12,6 +12,13 @@ static GPIO_TypeDef* const LED_PORT = GPIOB;
 
 static constexpr uint32_t SAMPLE_INTERVAL_MS = 100;
 
+static constexpr uint16_t SMA_WINDOW_SIZE = 8;
+
+static uint16_t smaBuffer[SMA_WINDOW_SIZE] = {};
+static uint32_t smaSum = 0;
+static uint16_t smaIndex = 0;
+static uint16_t smaCount = 0;
+
 extern "C" void SysTick_Handler(void) {
     HAL_IncTick();
 }
@@ -139,18 +146,34 @@ static void LED_Set(bool enabled) {
     );
 }
 
+static uint16_t SMA_Update(uint16_t value) {
+    smaSum -= smaBuffer[smaIndex];
+    smaBuffer[smaIndex] = value;
+    smaSum += value;
+    smaIndex = (smaIndex + 1) % SMA_WINDOW_SIZE;
+
+    if (smaCount < SMA_WINDOW_SIZE) {
+        ++smaCount;
+    }
+
+    return static_cast<uint16_t>(smaSum / smaCount);
+}
+
 static void Light_Process(uint16_t adcValue) {
-    const bool isDark = adcValue < LIGHT_THRESHOLD;
+    const uint16_t filteredValue = SMA_Update(adcValue);
+
+    const bool isDark = filteredValue < LIGHT_THRESHOLD;
 
     LED_Set(isDark);
 
-    char buffer[80];
+    char buffer[96];
 
     std::snprintf(
         buffer,
         sizeof(buffer),
-        "ADC=%4u | Threshold=%4u | LED=%s\r\n",
+        "Raw=%4u | SMA=%4u | Threshold=%4u | LED=%s\r\n",
         static_cast<unsigned>(adcValue),
+        static_cast<unsigned>(filteredValue),
         static_cast<unsigned>(LIGHT_THRESHOLD),
         isDark ? "ON" : "OFF"
     );
@@ -165,7 +188,7 @@ int main() {
     UART2_Init();
     ADC1_Init();
 
-    UART_Log("\r\nStage 03 - Threshold Control\r\n");
+    UART_Log("\r\nStage 04 - SMA Filtering\r\n");
 
     while (true) {
         uint16_t adcValue = 0;
