@@ -18,9 +18,14 @@ static bool lightEnabled = false;
 static constexpr uint16_t LED_PIN = GPIO_PIN_0;
 static GPIO_TypeDef* const LED_PORT = GPIOB;
 
-static constexpr uint32_t SAMPLE_INTERVAL_MS = 100;
+static constexpr uint32_t SAMPLE_INTERVAL_MS = 50;
 
 static constexpr uint16_t SMA_WINDOW_SIZE = 8;
+
+static_assert(
+    SMA_WINDOW_SIZE > 0,
+    "SMA window must not be empty"
+);
 
 static uint16_t smaBuffer[SMA_WINDOW_SIZE] = {};
 static uint32_t smaSum = 0;
@@ -61,7 +66,7 @@ static void GPIO_Init() {
 
     HAL_GPIO_Init(GPIOA, &gpio);
 
-    // PC13 — LED (Active Low)
+    // PB0 — External LED (Active High)
     HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
 
     gpio.Pin = LED_PIN;
@@ -211,17 +216,24 @@ int main() {
     UART2_Init();
     ADC1_Init();
 
-    UART_Log("\r\nStage 05 - SMA & Hysteresis Control\r\n");
+    UART_Log("\r\nSMA & Hysteresis Control\r\n");
+
+    uint32_t lastSampleTick =
+        HAL_GetTick() - SAMPLE_INTERVAL_MS;
 
     while (true) {
-        uint16_t adcValue = 0;
+        const uint32_t now = HAL_GetTick();
 
-        if (ADC_Read(adcValue)) {
-            Light_Process(adcValue);
-        } else {
-            UART_Log("[ERROR] ADC conversion failed\r\n");
+        if (now - lastSampleTick >= SAMPLE_INTERVAL_MS) {
+            lastSampleTick = now;
+
+            uint16_t adcValue = 0;
+
+            if (ADC_Read(adcValue)) {
+                Light_Process(adcValue);
+            } else {
+                UART_Log("[ERROR] ADC conversion failed\r\n");
+            }
         }
-
-        HAL_Delay(SAMPLE_INTERVAL_MS);
     }
 }
