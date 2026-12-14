@@ -134,6 +134,32 @@ static void ADC1_Init() {
     if (HAL_ADC_ConfigChannel(&hadc1, &channel) != HAL_OK) {
         Error_Handler();
     }
+
+    // Injected Group — VREFINT
+    ADC_InjectionConfTypeDef injected = {};
+
+    injected.InjectedChannel = ADC_CHANNEL_VREFINT;
+    injected.InjectedRank = ADC_INJECTED_RANK_1;
+    injected.InjectedSamplingTime = ADC_SAMPLETIME_480CYCLES;
+
+    injected.InjectedOffset = 0;
+    injected.InjectedNbrOfConversion = 1;
+
+    injected.InjectedDiscontinuousConvMode = DISABLE;
+    injected.AutoInjectedConv = DISABLE;
+
+    injected.ExternalTrigInjecConvEdge =
+        ADC_EXTERNALTRIGINJECCONVEDGE_NONE;
+
+    injected.ExternalTrigInjecConv =
+        ADC_INJECTED_SOFTWARE_START;
+
+    if (HAL_ADCEx_InjectedConfigChannel(
+            &hadc1,
+            &injected
+        ) != HAL_OK) {
+        Error_Handler();
+    }
 }
 
 static bool ADC_Read(uint16_t& value) {
@@ -149,6 +175,30 @@ static bool ADC_Read(uint16_t& value) {
     value = static_cast<uint16_t>(HAL_ADC_GetValue(&hadc1));
 
     return HAL_ADC_Stop(&hadc1) == HAL_OK;
+}
+
+static bool ADC_ReadInjected(uint16_t& value) {
+    if (HAL_ADCEx_InjectedStart(&hadc1) != HAL_OK) {
+        return false;
+    }
+
+    if (HAL_ADCEx_InjectedPollForConversion(
+            &hadc1,
+            10
+        ) != HAL_OK) {
+
+        HAL_ADCEx_InjectedStop(&hadc1);
+        return false;
+    }
+
+    value = static_cast<uint16_t>(
+        HAL_ADCEx_InjectedGetValue(
+            &hadc1,
+            ADC_INJECTED_RANK_1
+        )
+    );
+
+    return HAL_ADCEx_InjectedStop(&hadc1) == HAL_OK;
 }
 
 static void LED_Set(bool enabled) {
@@ -209,14 +259,18 @@ static void Light_Process(uint16_t adcValue) {
     UART_Log(buffer);
 }
 
-static void Potentiometer_Process(uint16_t adcValue) {
-    char buffer[64];
+static void ADC_Process(
+    uint16_t potentiometerRaw,
+    uint16_t vrefintRaw
+) {
+    char buffer[80];
 
     std::snprintf(
         buffer,
         sizeof(buffer),
-        "RAW=%4u\r\n",
-        static_cast<unsigned>(adcValue)
+        "Regular=%4u | Injected=%4u\r\n",
+        static_cast<unsigned>(potentiometerRaw),
+        static_cast<unsigned>(vrefintRaw)
     );
 
     UART_Log(buffer);
@@ -230,7 +284,7 @@ int main() {
     ADC1_Init();
 
     UART_Log("\r\nAdvanced ADC Application\r\n");
-    UART_Log("Stage 00 - Potentiometer RAW Measurement\r\n");
+    UART_Log("D02.2 - Regular & Injected Software Trigger\r\n");
 
     uint32_t lastSampleTick =
         HAL_GetTick() - SAMPLE_INTERVAL_MS;
@@ -241,14 +295,20 @@ int main() {
         if (now - lastSampleTick >= SAMPLE_INTERVAL_MS) {
             lastSampleTick = now;
 
-            uint16_t adcValue = 0;
+            uint16_t potentiometerRaw = 0;
+            uint16_t vrefintRaw = 0;
 
-            if (ADC_Read(adcValue)) {
-                Potentiometer_Process(adcValue);
-                // Light_Process(adcValue);
-            } else {
-                UART_Log("[ERROR] ADC conversion failed\r\n");
+            if (!ADC_Read(potentiometerRaw)) {
+                UART_Log("[ERROR] Regular conversion failed\r\n");
+                continue;
             }
+
+            if (!ADC_ReadInjected(vrefintRaw)) {
+                UART_Log("[ERROR] Injected conversion failed\r\n");
+                continue;
+            }
+
+            ADC_Process(potentiometerRaw, vrefintRaw);
         }
     }
 }
