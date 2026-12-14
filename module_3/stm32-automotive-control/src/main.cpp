@@ -35,11 +35,72 @@ static volatile uint32_t adcSampleCount = 0;
 static volatile uint32_t adcOverrunCount = 0;
 static volatile uint32_t adcErrorCount = 0;
 
+static constexpr uint32_t ADC_BUFFER_SIZE = 32U;
+
+static constexpr uint32_t ADC_BUFFER_MASK =
+    ADC_BUFFER_SIZE - 1U;
+
+static_assert(
+    ADC_BUFFER_SIZE >= 2U &&
+    (ADC_BUFFER_SIZE & ADC_BUFFER_MASK) == 0U,
+    "ADC buffer size must be a power of two"
+);
+
+static volatile uint16_t adcBuffer[ADC_BUFFER_SIZE]{};
+
+static volatile uint32_t adcBufferHead = 0;
+static volatile uint32_t adcBufferTail = 0;
+
+static volatile uint32_t adcBufferDropCount = 0;
+
+static uint32_t adcProcessedCount = 0;
+static uint16_t adcProcessedRaw = 0;
+
+static void ADC_BufferPush(uint16_t sample) {
+    const uint32_t head = adcBufferHead;
+
+    const uint32_t nextHead =
+        (head + 1U) & ADC_BUFFER_MASK;
+
+    if (nextHead == adcBufferTail) {
+        ++adcBufferDropCount;
+        return;
+    }
+
+    adcBuffer[head] = sample;
+
+    adcBufferHead = nextHead;
+}
+
+static bool ADC_BufferPop(uint16_t& sample) {
+    const uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+
+    const uint32_t tail = adcBufferTail;
+
+    if (tail == adcBufferHead) {
+        __set_PRIMASK(primask);
+        return false;
+    }
+
+    sample = adcBuffer[tail];
+
+    adcBufferTail =
+        (tail + 1U) & ADC_BUFFER_MASK;
+
+    __set_PRIMASK(primask);
+
+    return true;
+}
+
 struct ADCSnapshot {
     uint32_t raw;
     uint32_t samples;
     uint32_t overruns;
     uint32_t errors;
+    uint32_t bufferDrops;
+    uint32_t bufferPending;
 };
 
 static ADCSnapshot ADC_GetSnapshot() {
@@ -51,7 +112,11 @@ static ADCSnapshot ADC_GetSnapshot() {
         adcRaw,
         adcSampleCount,
         adcOverrunCount,
-        adcErrorCount
+        adcErrorCount,
+        adcBufferDropCount,
+
+        (adcBufferHead - adcBufferTail)
+            & ADC_BUFFER_MASK
     };
 
     __set_PRIMASK(primask);
@@ -74,7 +139,7 @@ int main() {
     UART_Write("\r\n");
     UART_Write("================================\r\n");
     UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S02.5 - ADC Interrupt Acquisition\r\n");
+    UART_Write("AC-S02.6a - ADC Sample Ring Buffer\r\n");
     UART_Write("================================\r\n");
 
     // Arm ADC for external triggering.
@@ -89,7 +154,7 @@ int main() {
         Error_Handler();
     }
 
-    char buffer[128];
+    char buffer[256];
 
     std::snprintf(
         buffer,
@@ -117,6 +182,14 @@ int main() {
     while (true) {
         const uint32_t now = HAL_GetTick();
 
+        // ADC sample processing task
+        uint16_t sample = 0;
+
+        while (ADC_BufferPop(sample)) {
+            adcProcessedRaw = sample;
+            ++adcProcessedCount;
+        }
+
         // Heartbeat task
         if ((now - lastLedTick) >= 500U) {
             lastLedTick = now;
@@ -142,13 +215,35 @@ int main() {
             std::snprintf(
                 buffer,
                 sizeof(buffer),
-                "[ADC] Raw=%lu | Total=%lu | "
-                "Samples=%lu | OVR=%lu | ERR=%lu\r\n",
-                static_cast<unsigned long>(snapshot.raw),
-                static_cast<unsigned long>(snapshot.samples),
-                static_cast<unsigned long>(samplesPerInterval),
-                static_cast<unsigned long>(snapshot.overruns),
-                static_cast<unsigned long>(snapshot.errors)
+                "[ADC] Raw=%lu | RX=%lu | "
+                "Processed=%lu | Samples=%lu | "
+                "Pending=%lu | Drop=%lu | "
+                "OVR=%lu | ERR=%lu\r\n",
+
+                static_cast<unsigned long>(
+                    adcProcessedRaw
+                ),
+                static_cast<unsigned long>(
+                    snapshot.samples
+                ),
+                static_cast<unsigned long>(
+                    adcProcessedCount
+                ),
+                static_cast<unsigned long>(
+                    samplesPerInterval
+                ),
+                static_cast<unsigned long>(
+                    snapshot.bufferPending
+                ),
+                static_cast<unsigned long>(
+                    snapshot.bufferDrops
+                ),
+                static_cast<unsigned long>(
+                    snapshot.overruns
+                ),
+                static_cast<unsigned long>(
+                    snapshot.errors
+                )
             );
 
             UART_Write(buffer);
@@ -387,15 +482,22 @@ extern "C" void ADC_IRQHandler() {
 }
 
 extern "C" void HAL_ADC_ConvCpltCallback(
-    ADC_HandleTypeDef* hadc) 
+    ADC_HandleTypeDef* hadc)
 {
     if (hadc->Instance != ADC1) {
         return;
     }
 
-    adcRaw = HAL_ADC_GetValue(hadc);
+    const uint16_t sample =
+        static_cast<uint16_t>(
+            HAL_ADC_GetValue(hadc)
+        );
+
+    adcRaw = sample;
 
     ++adcSampleCount;
+
+    ADC_BufferPush(sample);
 }
 
 extern "C" void HAL_ADC_ErrorCallback(
