@@ -12,8 +12,51 @@ static void StatusLED_Init();
 static void SystemClock_Config();
 static void Error_Handler();
 
+static constexpr uint16_t HEADLIGHTS_PIN = GPIO_PIN_12;
+
+static void Headlights_Init();
+static void Headlights_Set(bool enabled);
+
+static ADC_HandleTypeDef hadc1{};
+
+static void ADC1_Init();
+
+static TIM_HandleTypeDef htim5{};
+
+static void TIM5_Init();
+
 extern "C" void SysTick_Handler() {
     HAL_IncTick();
+}
+
+// Diagnostic variables
+static volatile uint32_t adcRaw = 0;
+static volatile uint32_t adcSampleCount = 0;
+static volatile uint32_t adcOverrunCount = 0;
+static volatile uint32_t adcErrorCount = 0;
+
+struct ADCSnapshot {
+    uint32_t raw;
+    uint32_t samples;
+    uint32_t overruns;
+    uint32_t errors;
+};
+
+static ADCSnapshot ADC_GetSnapshot() {
+    const uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+
+    const ADCSnapshot snapshot{
+        adcRaw,
+        adcSampleCount,
+        adcOverrunCount,
+        adcErrorCount
+    };
+
+    __set_PRIMASK(primask);
+
+    return snapshot;
 }
 
 int main() {
@@ -24,12 +67,27 @@ int main() {
     SystemClock_Config();
     UART2_Init();
     StatusLED_Init();
+    Headlights_Init();
+    ADC1_Init();
+    TIM5_Init();
 
     UART_Write("\r\n");
     UART_Write("================================\r\n");
     UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S01.4 - UART Bring-up\r\n");
+    UART_Write("AC-S02.5 - ADC Interrupt Acquisition\r\n");
     UART_Write("================================\r\n");
+
+    // Arm ADC for external triggering.
+    if (HAL_ADC_Start_IT(&hadc1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    // Start hardware compare events.
+    if (HAL_TIM_OC_Start(
+            &htim5,
+            TIM_CHANNEL_1) != HAL_OK) {
+        Error_Handler();
+    }
 
     char buffer[128];
 
@@ -54,6 +112,7 @@ int main() {
 
     uint32_t lastLogTick = HAL_GetTick();
     uint32_t lastLedTick = lastLogTick;
+    uint32_t lastSampleCount = 0;
 
     while (true) {
         const uint32_t now = HAL_GetTick();
@@ -72,11 +131,24 @@ int main() {
         if ((now - lastLogTick) >= 1000U) {
             lastLogTick = now;
 
+            const ADCSnapshot snapshot =
+                ADC_GetSnapshot();
+
+            const uint32_t samplesPerInterval =
+                snapshot.samples - lastSampleCount;
+
+            lastSampleCount = snapshot.samples;
+
             std::snprintf(
                 buffer,
                 sizeof(buffer),
-                "[INFO] Uptime = %lu ms\r\n",
-                static_cast<unsigned long>(now)
+                "[ADC] Raw=%lu | Total=%lu | "
+                "Samples=%lu | OVR=%lu | ERR=%lu\r\n",
+                static_cast<unsigned long>(snapshot.raw),
+                static_cast<unsigned long>(snapshot.samples),
+                static_cast<unsigned long>(samplesPerInterval),
+                static_cast<unsigned long>(snapshot.overruns),
+                static_cast<unsigned long>(snapshot.errors)
             );
 
             UART_Write(buffer);
@@ -187,6 +259,160 @@ static void StatusLED_Init() {
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
 
     HAL_GPIO_Init(GPIOC, &gpio);
+}
+
+static void Headlights_Init() {
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    // Keep headlights OFF during initialization.
+    HAL_GPIO_WritePin(
+        GPIOB,
+        HEADLIGHTS_PIN,
+        GPIO_PIN_RESET
+    );
+
+    GPIO_InitTypeDef gpio{};
+
+    gpio.Pin = HEADLIGHTS_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+
+    HAL_GPIO_Init(GPIOB, &gpio);
+}
+
+static void Headlights_Set(bool enabled) {
+    HAL_GPIO_WritePin(
+        GPIOB,
+        HEADLIGHTS_PIN,
+        enabled ? GPIO_PIN_SET : GPIO_PIN_RESET
+    );
+}
+
+static void ADC1_Init() {
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_ADC1_CLK_ENABLE();
+
+    GPIO_InitTypeDef gpio{};
+
+    gpio.Pin = GPIO_PIN_4;
+    gpio.Mode = GPIO_MODE_ANALOG;
+    gpio.Pull = GPIO_NOPULL;
+
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    hadc1.Instance = ADC1;
+
+    hadc1.Init.ClockPrescaler =
+        ADC_CLOCK_SYNC_PCLK_DIV4;
+
+    hadc1.Init.Resolution =
+        ADC_RESOLUTION_12B;
+
+    hadc1.Init.ScanConvMode = DISABLE;
+    hadc1.Init.ContinuousConvMode = DISABLE;
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+
+    hadc1.Init.ExternalTrigConvEdge =
+        ADC_EXTERNALTRIGCONVEDGE_RISING;
+
+    hadc1.Init.ExternalTrigConv =
+        ADC_EXTERNALTRIGCONV_T5_CC1;
+
+    hadc1.Init.DataAlign =
+        ADC_DATAALIGN_RIGHT;
+
+    hadc1.Init.NbrOfConversion = 1;
+    hadc1.Init.DMAContinuousRequests = DISABLE;
+
+    hadc1.Init.EOCSelection =
+        ADC_EOC_SINGLE_CONV;
+
+    if (HAL_ADC_Init(&hadc1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    ADC_ChannelConfTypeDef channel{};
+
+    channel.Channel = ADC_CHANNEL_4;
+    channel.Rank = 1;
+    channel.SamplingTime =
+        ADC_SAMPLETIME_84CYCLES;
+
+    if (HAL_ADC_ConfigChannel(
+            &hadc1,
+            &channel) != HAL_OK) {
+        Error_Handler();
+    }
+
+    HAL_NVIC_SetPriority(ADC_IRQn, 5, 0);
+    HAL_NVIC_ClearPendingIRQ(ADC_IRQn);
+    HAL_NVIC_EnableIRQ(ADC_IRQn);
+}
+
+static void TIM5_Init() {
+    __HAL_RCC_TIM5_CLK_ENABLE();
+
+    htim5.Instance = TIM5;
+
+    htim5.Init.Prescaler = 99;
+    htim5.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim5.Init.Period = 9999;
+    htim5.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+
+    htim5.Init.AutoReloadPreload =
+        TIM_AUTORELOAD_PRELOAD_DISABLE;
+
+    if (HAL_TIM_OC_Init(&htim5) != HAL_OK) {
+        Error_Handler();
+    }
+
+    TIM_OC_InitTypeDef oc{};
+
+    oc.OCMode = TIM_OCMODE_PWM2;
+    oc.Pulse = 5000;
+    oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+    oc.OCFastMode = TIM_OCFAST_DISABLE;
+
+    if (HAL_TIM_OC_ConfigChannel(
+            &htim5,
+            &oc,
+            TIM_CHANNEL_1) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+extern "C" void ADC_IRQHandler() {
+    HAL_ADC_IRQHandler(&hadc1);
+}
+
+extern "C" void HAL_ADC_ConvCpltCallback(
+    ADC_HandleTypeDef* hadc) 
+{
+    if (hadc->Instance != ADC1) {
+        return;
+    }
+
+    adcRaw = HAL_ADC_GetValue(hadc);
+
+    ++adcSampleCount;
+}
+
+extern "C" void HAL_ADC_ErrorCallback(
+    ADC_HandleTypeDef* hadc)
+{
+    if (hadc->Instance != ADC1) {
+        return;
+    }
+
+    const uint32_t error =
+        HAL_ADC_GetError(hadc);
+
+    ++adcErrorCount;
+
+    if ((error & HAL_ADC_ERROR_OVR) != 0U) {
+        ++adcOverrunCount;
+    }
 }
 
 static void Error_Handler() {
