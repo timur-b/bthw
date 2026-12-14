@@ -4,6 +4,7 @@
 
 static ADC_HandleTypeDef hadc1 = {};
 static UART_HandleTypeDef huart2 = {};
+static TIM_HandleTypeDef htim2 = {};
 
 static constexpr uint16_t LIGHT_ON_THRESHOLD  = 2400;
 static constexpr uint16_t LIGHT_OFF_THRESHOLD = 2600;
@@ -104,6 +105,35 @@ static void UART_Log(const char* message) {
     );
 }
 
+static void TIM2_Init() {
+    __HAL_RCC_TIM2_CLK_ENABLE();
+
+    htim2.Instance = TIM2;
+
+    htim2.Init.Prescaler = 15999;
+    htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim2.Init.Period = 99;
+    htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim2.Init.AutoReloadPreload =
+        TIM_AUTORELOAD_PRELOAD_DISABLE;
+
+    if (HAL_TIM_Base_Init(&htim2) != HAL_OK) {
+        Error_Handler();
+    }
+
+    TIM_MasterConfigTypeDef master = {};
+
+    master.MasterOutputTrigger = TIM_TRGO_UPDATE;
+    master.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+
+    if (HAL_TIMEx_MasterConfigSynchronization(
+            &htim2,
+            &master
+        ) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
 static void ADC1_Init() {
     __HAL_RCC_ADC1_CLK_ENABLE();
 
@@ -114,8 +144,8 @@ static void ADC1_Init() {
     hadc1.Init.ScanConvMode = DISABLE;
     hadc1.Init.ContinuousConvMode = DISABLE;
     hadc1.Init.DiscontinuousConvMode = DISABLE;
-    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
+    hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
     hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
     hadc1.Init.NbrOfConversion = 1;
     hadc1.Init.DMAContinuousRequests = DISABLE;
@@ -282,33 +312,52 @@ int main() {
     GPIO_Init();
     UART2_Init();
     ADC1_Init();
+    TIM2_Init();
 
     UART_Log("\r\nAdvanced ADC Application\r\n");
-    UART_Log("D02.2 - Regular & Injected Software Trigger\r\n");
+    UART_Log("D03.2 - Regular Hardware Trigger\r\n");
 
-    uint32_t lastSampleTick =
-        HAL_GetTick() - SAMPLE_INTERVAL_MS;
+    // Enable ADC and arm the hardware trigger.
+    if (HAL_ADC_Start(&hadc1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    // Start periodic hardware trigger generation.
+    if (HAL_TIM_Base_Start(&htim2) != HAL_OK) {
+        Error_Handler();
+    }
+
+    uint32_t previousTick = HAL_GetTick();
 
     while (true) {
-        const uint32_t now = HAL_GetTick();
+        if (HAL_ADC_PollForConversion(
+                &hadc1,
+                200
+            ) != HAL_OK) {
 
-        if (now - lastSampleTick >= SAMPLE_INTERVAL_MS) {
-            lastSampleTick = now;
-
-            uint16_t potentiometerRaw = 0;
-            uint16_t vrefintRaw = 0;
-
-            if (!ADC_Read(potentiometerRaw)) {
-                UART_Log("[ERROR] Regular conversion failed\r\n");
-                continue;
-            }
-
-            if (!ADC_ReadInjected(vrefintRaw)) {
-                UART_Log("[ERROR] Injected conversion failed\r\n");
-                continue;
-            }
-
-            ADC_Process(potentiometerRaw, vrefintRaw);
+            UART_Log("[ERROR] ADC conversion timeout\r\n");
+            continue;
         }
+
+        const uint16_t raw = static_cast<uint16_t>(
+            HAL_ADC_GetValue(&hadc1)
+        );
+
+        const uint32_t now = HAL_GetTick();
+        const uint32_t dt = now - previousTick;
+
+        previousTick = now;
+
+        char buffer[80];
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "Regular=%4u | dt=%lu ms\r\n",
+            static_cast<unsigned>(raw),
+            static_cast<unsigned long>(dt)
+        );
+
+        UART_Log(buffer);
     }
 }
