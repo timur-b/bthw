@@ -1,0 +1,254 @@
+#include "stm32f4xx_hal.h"
+#include <cstdio>
+#include <cstring>
+
+static ADC_HandleTypeDef hadc1 = {};
+static UART_HandleTypeDef huart2 = {};
+
+static constexpr uint16_t LIGHT_ON_THRESHOLD  = 2400;
+static constexpr uint16_t LIGHT_OFF_THRESHOLD = 2600;
+
+static_assert(
+    LIGHT_ON_THRESHOLD < LIGHT_OFF_THRESHOLD,
+    "Invalid hysteresis thresholds"
+);
+
+static bool lightEnabled = false;
+
+static constexpr uint16_t LED_PIN = GPIO_PIN_0;
+static GPIO_TypeDef* const LED_PORT = GPIOB;
+
+static constexpr uint32_t SAMPLE_INTERVAL_MS = 100;
+
+static constexpr uint16_t SMA_WINDOW_SIZE = 8;
+
+static_assert(
+    SMA_WINDOW_SIZE > 0,
+    "SMA window must not be empty"
+);
+
+static uint16_t smaBuffer[SMA_WINDOW_SIZE] = {};
+static uint32_t smaSum = 0;
+static uint16_t smaIndex = 0;
+static uint16_t smaCount = 0;
+
+extern "C" void SysTick_Handler(void) {
+    HAL_IncTick();
+}
+
+static void Error_Handler() {
+    __disable_irq();
+
+    while (true) {
+
+    }
+}
+
+static void GPIO_Init() {
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    GPIO_InitTypeDef gpio = {};
+
+    // PA7 — ADC1_IN7
+    gpio.Pin = GPIO_PIN_7;
+    gpio.Mode = GPIO_MODE_ANALOG;
+    gpio.Pull = GPIO_NOPULL;
+
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    // PA2 / PA3 — USART2
+    gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+    gpio.Alternate = GPIO_AF7_USART2;
+
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    // PB0 — External LED (Active High)
+    HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
+
+    gpio.Pin = LED_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = 0;
+
+    HAL_GPIO_Init(LED_PORT, &gpio);
+}
+
+static void UART2_Init() {
+    __HAL_RCC_USART2_CLK_ENABLE();
+
+    huart2.Instance = USART2;
+    huart2.Init.BaudRate = 115200;
+    huart2.Init.WordLength = UART_WORDLENGTH_8B;
+    huart2.Init.StopBits = UART_STOPBITS_1;
+    huart2.Init.Parity = UART_PARITY_NONE;
+    huart2.Init.Mode = UART_MODE_TX_RX;
+    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+
+    if (HAL_UART_Init(&huart2) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+static void UART_Log(const char* message) {
+    HAL_UART_Transmit(
+        &huart2,
+        reinterpret_cast<const uint8_t*>(message),
+        static_cast<uint16_t>(std::strlen(message)),
+        100
+    );
+}
+
+static void ADC1_Init() {
+    __HAL_RCC_ADC1_CLK_ENABLE();
+
+    hadc1.Instance = ADC1;
+
+    hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+    hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+    hadc1.Init.ScanConvMode = DISABLE;
+    hadc1.Init.ContinuousConvMode = DISABLE;
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.NbrOfConversion = 1;
+    hadc1.Init.DMAContinuousRequests = DISABLE;
+    hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+
+    if (HAL_ADC_Init(&hadc1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    ADC_ChannelConfTypeDef channel = {};
+
+    channel.Channel = ADC_CHANNEL_7;
+    channel.Rank = 1;
+    channel.SamplingTime = ADC_SAMPLETIME_144CYCLES;
+
+    if (HAL_ADC_ConfigChannel(&hadc1, &channel) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+static bool ADC_Read(uint16_t& value) {
+    if (HAL_ADC_Start(&hadc1) != HAL_OK) {
+        return false;
+    }
+
+    if (HAL_ADC_PollForConversion(&hadc1, 10) != HAL_OK) {
+        HAL_ADC_Stop(&hadc1);
+        return false;
+    }
+
+    value = static_cast<uint16_t>(HAL_ADC_GetValue(&hadc1));
+
+    return HAL_ADC_Stop(&hadc1) == HAL_OK;
+}
+
+static void LED_Set(bool enabled) {
+    HAL_GPIO_WritePin(
+        LED_PORT,
+        LED_PIN,
+        enabled ? GPIO_PIN_SET : GPIO_PIN_RESET
+    );
+}
+
+static uint16_t SMA_Update(uint16_t value) {
+    smaSum -= smaBuffer[smaIndex];
+    smaBuffer[smaIndex] = value;
+    smaSum += value;
+    smaIndex = (smaIndex + 1) % SMA_WINDOW_SIZE;
+
+    if (smaCount < SMA_WINDOW_SIZE) {
+        ++smaCount;
+    }
+
+    return static_cast<uint16_t>(smaSum / smaCount);
+}
+
+static bool Hysteresis_Update(uint16_t value) {
+    if (lightEnabled) {
+        if (value >= LIGHT_OFF_THRESHOLD) {
+            lightEnabled = false;
+        }
+    } else {
+        if (value <= LIGHT_ON_THRESHOLD) {
+            lightEnabled = true;
+        }
+    }
+
+    return lightEnabled;
+}
+
+static void Light_Process(uint16_t adcValue) {
+    const uint16_t filteredValue = SMA_Update(adcValue);
+
+    const bool enabled = Hysteresis_Update(filteredValue);
+
+    LED_Set(enabled);
+
+    char buffer[128];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "Raw=%4u | SMA=%4u | ON=%4u | OFF=%4u | LED=%s\r\n",
+        static_cast<unsigned>(adcValue),
+        static_cast<unsigned>(filteredValue),
+        static_cast<unsigned>(LIGHT_ON_THRESHOLD),
+        static_cast<unsigned>(LIGHT_OFF_THRESHOLD),
+        enabled ? "ON" : "OFF"
+    );
+
+    UART_Log(buffer);
+}
+
+static void Potentiometer_Process(uint16_t adcValue) {
+    char buffer[64];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "RAW=%4u\r\n",
+        static_cast<unsigned>(adcValue)
+    );
+
+    UART_Log(buffer);
+}
+
+int main() {
+    HAL_Init();
+
+    GPIO_Init();
+    UART2_Init();
+    ADC1_Init();
+
+    UART_Log("\r\nAdvanced ADC Application\r\n");
+    UART_Log("Stage 00 - Potentiometer RAW Measurement\r\n");
+
+    uint32_t lastSampleTick =
+        HAL_GetTick() - SAMPLE_INTERVAL_MS;
+
+    while (true) {
+        const uint32_t now = HAL_GetTick();
+
+        if (now - lastSampleTick >= SAMPLE_INTERVAL_MS) {
+            lastSampleTick = now;
+
+            uint16_t adcValue = 0;
+
+            if (ADC_Read(adcValue)) {
+                Potentiometer_Process(adcValue);
+                // Light_Process(adcValue);
+            } else {
+                UART_Log("[ERROR] ADC conversion failed\r\n");
+            }
+        }
+    }
+}
