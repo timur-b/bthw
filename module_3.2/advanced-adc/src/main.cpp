@@ -33,6 +33,15 @@ static uint32_t smaSum = 0;
 static uint16_t smaIndex = 0;
 static uint16_t smaCount = 0;
 
+// Diagnostic variables
+static volatile uint16_t adcRegularRaw = 0;
+static volatile uint16_t adcInjectedRaw = 0;
+
+static volatile uint32_t adcRegularCount = 0;
+static volatile uint32_t adcInjectedCount = 0;
+static volatile uint32_t adcErrorCount = 0;
+static volatile uint32_t adcLastError = 0;
+
 extern "C" void SysTick_Handler(void) {
     HAL_IncTick();
 }
@@ -43,6 +52,52 @@ static void Error_Handler() {
     while (true) {
 
     }
+}
+
+extern "C" void ADC_IRQHandler(void) {
+    HAL_ADC_IRQHandler(&hadc1);
+}
+
+extern "C" void HAL_ADC_ConvCpltCallback(
+    ADC_HandleTypeDef* hadc
+) {
+    if (hadc->Instance != ADC1) {
+        return;
+    }
+
+    adcRegularRaw = static_cast<uint16_t>(
+        HAL_ADC_GetValue(hadc)
+    );
+
+    ++adcRegularCount;
+}
+
+extern "C" void HAL_ADCEx_InjectedConvCpltCallback(
+    ADC_HandleTypeDef* hadc
+) {
+    if (hadc->Instance != ADC1) {
+        return;
+    }
+
+    adcInjectedRaw = static_cast<uint16_t>(
+        HAL_ADCEx_InjectedGetValue(
+            hadc,
+            ADC_INJECTED_RANK_1
+        )
+    );
+
+    ++adcInjectedCount;
+}
+
+extern "C" void HAL_ADC_ErrorCallback(
+    ADC_HandleTypeDef* hadc
+) {
+    if (hadc->Instance != ADC1) {
+        return;
+    }
+
+    adcLastError = HAL_ADC_GetError(hadc);
+    ++adcErrorCount;
 }
 
 static void GPIO_Init() {
@@ -190,6 +245,9 @@ static void ADC1_Init() {
         ) != HAL_OK) {
         Error_Handler();
     }
+
+    HAL_NVIC_SetPriority(ADC_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(ADC_IRQn);
 }
 
 static bool ADC_Read(uint16_t& value) {
@@ -315,14 +373,19 @@ int main() {
     TIM2_Init();
 
     UART_Log("\r\nAdvanced ADC Application\r\n");
-    UART_Log("D03.3 - Automatic Injected Conversion\r\n");
+    UART_Log("D04.1 - ADC Interrupts\r\n");
 
-    // Enable ADC and arm the regular hardware trigger.
-    if (HAL_ADC_Start(&hadc1) != HAL_OK) {
+    // Arm injected conversion interrupt.
+    if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) {
         Error_Handler();
     }
 
-    // Start periodic trigger generation.
+    // Arm regular conversion and overrun interrupts.
+    if (HAL_ADC_Start_IT(&hadc1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    // Start periodic hardware trigger generation.
     if (HAL_TIM_Base_Start(&htim2) != HAL_OK) {
         Error_Handler();
     }
@@ -330,55 +393,26 @@ int main() {
     uint32_t previousTick = HAL_GetTick();
 
     while (true) {
-        // Wait for regular conversion.
-        if (HAL_ADC_PollForConversion(
-                &hadc1,
-                200
-            ) != HAL_OK) {
-
-            UART_Log("[ERROR] Regular conversion timeout\r\n");
-            continue;
-        }
-
-        const uint16_t potentiometerRaw =
-            static_cast<uint16_t>(
-                HAL_ADC_GetValue(&hadc1)
-            );
-
-        // Wait for automatic injected conversion.
-        if (HAL_ADCEx_InjectedPollForConversion(
-                &hadc1,
-                10
-            ) != HAL_OK) {
-
-            UART_Log("[ERROR] Injected conversion timeout\r\n");
-            continue;
-        }
-
-        const uint16_t vrefintRaw =
-            static_cast<uint16_t>(
-                HAL_ADCEx_InjectedGetValue(
-                    &hadc1,
-                    ADC_INJECTED_RANK_1
-                )
-            );
-
         const uint32_t now = HAL_GetTick();
-        const uint32_t dt = now - previousTick;
 
-        previousTick = now;
+        if (now - previousTick >= 1000U) {
+            previousTick = now;
 
-        char buffer[96];
+            char buffer[160];
 
-        std::snprintf(
-            buffer,
-            sizeof(buffer),
-            "Regular=%4u | Injected=%4u | dt=%lu ms\r\n",
-            static_cast<unsigned>(potentiometerRaw),
-            static_cast<unsigned>(vrefintRaw),
-            static_cast<unsigned long>(dt)
-        );
+            std::snprintf(
+                buffer,
+                sizeof(buffer),
+                "Regular=%4u | Injected=%4u"
+                " | R=%lu | J=%lu | Errors=%lu\r\n",
+                static_cast<unsigned>(adcRegularRaw),
+                static_cast<unsigned>(adcInjectedRaw),
+                static_cast<unsigned long>(adcRegularCount),
+                static_cast<unsigned long>(adcInjectedCount),
+                static_cast<unsigned long>(adcErrorCount)
+            );
 
-        UART_Log(buffer);
+            UART_Log(buffer);
+        }
     }
 }
