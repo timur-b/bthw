@@ -56,6 +56,52 @@ static volatile uint32_t adcBufferDropCount = 0;
 static uint32_t adcProcessedCount = 0;
 static uint16_t adcProcessedRaw = 0;
 
+// LDR Simple Moving Average filter
+
+static constexpr uint32_t SMA_WINDOW_SIZE = 8U;
+
+static constexpr uint32_t SMA_WINDOW_MASK =
+    SMA_WINDOW_SIZE - 1U;
+
+static_assert(
+    SMA_WINDOW_SIZE >= 2U &&
+    (SMA_WINDOW_SIZE & SMA_WINDOW_MASK) == 0U,
+    "SMA window size must be a power of two"
+);
+
+static uint16_t smaWindow[SMA_WINDOW_SIZE]{};
+
+static uint32_t smaIndex = 0;
+static uint32_t smaCount = 0;
+static uint32_t smaSum = 0;
+
+static uint16_t ldrFilteredRaw = 0;
+
+static uint16_t SMA_Update(uint16_t sample) {
+    // Remove the oldest sample from the sum.
+    smaSum -= smaWindow[smaIndex];
+
+    // Store the new sample.
+    smaWindow[smaIndex] = sample;
+
+    // Add the new sample to the sum.
+    smaSum += sample;
+
+    // Advance the circular write index.
+    smaIndex =
+        (smaIndex + 1U) & SMA_WINDOW_MASK;
+
+    // Handle initial window filling.
+    if (smaCount < SMA_WINDOW_SIZE) {
+        ++smaCount;
+    }
+
+    // Calculate the current average.
+    return static_cast<uint16_t>(
+        smaSum / smaCount
+    );
+}
+
 static void ADC_BufferPush(uint16_t sample) {
     const uint32_t head = adcBufferHead;
 
@@ -139,7 +185,7 @@ int main() {
     UART_Write("\r\n");
     UART_Write("================================\r\n");
     UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S02.6a - ADC Sample Ring Buffer\r\n");
+    UART_Write("AC-S02.6b - LDR SMA Filter\r\n");
     UART_Write("================================\r\n");
 
     // Arm ADC for external triggering.
@@ -187,6 +233,9 @@ int main() {
 
         while (ADC_BufferPop(sample)) {
             adcProcessedRaw = sample;
+
+            ldrFilteredRaw = SMA_Update(sample);
+
             ++adcProcessedCount;
         }
 
@@ -212,39 +261,49 @@ int main() {
 
             lastSampleCount = snapshot.samples;
 
-            std::snprintf(
-                buffer,
-                sizeof(buffer),
-                "[ADC] Raw=%lu | RX=%lu | "
-                "Processed=%lu | Samples=%lu | "
-                "Pending=%lu | Drop=%lu | "
-                "OVR=%lu | ERR=%lu\r\n",
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "[ADC] Raw=%lu | SMA=%lu | "
+            "Window=%lu | Sum=%lu | "
+            "RX=%lu | Processed=%lu | Samples=%lu | "
+            "Pending=%lu | Drop=%lu | "
+            "OVR=%lu | ERR=%lu\r\n",
 
-                static_cast<unsigned long>(
-                    adcProcessedRaw
-                ),
-                static_cast<unsigned long>(
-                    snapshot.samples
-                ),
-                static_cast<unsigned long>(
-                    adcProcessedCount
-                ),
-                static_cast<unsigned long>(
-                    samplesPerInterval
-                ),
-                static_cast<unsigned long>(
-                    snapshot.bufferPending
-                ),
-                static_cast<unsigned long>(
-                    snapshot.bufferDrops
-                ),
-                static_cast<unsigned long>(
-                    snapshot.overruns
-                ),
-                static_cast<unsigned long>(
-                    snapshot.errors
-                )
-            );
+            static_cast<unsigned long>(
+                adcProcessedRaw
+            ),
+            static_cast<unsigned long>(
+                ldrFilteredRaw
+            ),
+            static_cast<unsigned long>(
+                smaCount
+            ),
+            static_cast<unsigned long>(
+                smaSum
+            ),
+            static_cast<unsigned long>(
+                snapshot.samples
+            ),
+            static_cast<unsigned long>(
+                adcProcessedCount
+            ),
+            static_cast<unsigned long>(
+                samplesPerInterval
+            ),
+            static_cast<unsigned long>(
+                snapshot.bufferPending
+            ),
+            static_cast<unsigned long>(
+                snapshot.bufferDrops
+            ),
+            static_cast<unsigned long>(
+                snapshot.overruns
+            ),
+            static_cast<unsigned long>(
+                snapshot.errors
+            )
+        );
 
             UART_Write(buffer);
         }
