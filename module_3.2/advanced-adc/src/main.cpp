@@ -2,40 +2,17 @@
 #include <cstdio>
 #include <cstring>
 
+static constexpr bool DIAGNOSTIC_OUTPUT = false;
+
 static ADC_HandleTypeDef hadc1 = {};
 static UART_HandleTypeDef huart2 = {};
 static TIM_HandleTypeDef htim2 = {};
 
-static constexpr uint16_t LIGHT_ON_THRESHOLD  = 2400;
-static constexpr uint16_t LIGHT_OFF_THRESHOLD = 2600;
-
-static_assert(
-    LIGHT_ON_THRESHOLD < LIGHT_OFF_THRESHOLD,
-    "Invalid hysteresis thresholds"
-);
-
-static bool lightEnabled = false;
-
-static constexpr uint16_t LED_PIN = GPIO_PIN_0;
-static GPIO_TypeDef* const LED_PORT = GPIOB;
-
-static constexpr uint32_t SAMPLE_INTERVAL_MS = 100;
-
-static constexpr uint16_t SMA_WINDOW_SIZE = 8;
-
-static_assert(
-    SMA_WINDOW_SIZE > 0,
-    "SMA window must not be empty"
-);
-
-static uint16_t smaBuffer[SMA_WINDOW_SIZE] = {};
-static uint32_t smaSum = 0;
-static uint16_t smaIndex = 0;
-static uint16_t smaCount = 0;
-
 static constexpr uint32_t ADC_MAX_RAW = 4095U;
 static constexpr uint32_t VDDA_NOMINAL_MV = 3300U;
 static constexpr uint32_t VDDA_CAL_MV = 3300U;
+
+static constexpr uint32_t VOLTAGE_SCALE = 10U;
 
 static constexpr uintptr_t VREFINT_CAL_ADDRESS =
     0x1FFF7A2AU;
@@ -65,6 +42,8 @@ static volatile uint32_t adcRegularCount = 0;
 static volatile uint32_t adcInjectedCount = 0;
 static volatile uint32_t adcErrorCount = 0;
 static volatile uint32_t adcLastError = 0;
+
+static volatile uint32_t uartErrorCount = 0;
 
 extern "C" void SysTick_Handler(void) {
     HAL_IncTick();
@@ -192,7 +171,6 @@ static uint16_t VREFINT_ReadCalibration() {
 
 static void GPIO_Init() {
     __HAL_RCC_GPIOA_CLK_ENABLE();
-    __HAL_RCC_GPIOB_CLK_ENABLE();
 
     GPIO_InitTypeDef gpio = {};
 
@@ -211,17 +189,6 @@ static void GPIO_Init() {
     gpio.Alternate = GPIO_AF7_USART2;
 
     HAL_GPIO_Init(GPIOA, &gpio);
-
-    // PB0 — External LED (Active High)
-    HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET);
-
-    gpio.Pin = LED_PIN;
-    gpio.Mode = GPIO_MODE_OUTPUT_PP;
-    gpio.Pull = GPIO_NOPULL;
-    gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    gpio.Alternate = 0;
-
-    HAL_GPIO_Init(LED_PORT, &gpio);
 }
 
 static void UART2_Init() {
@@ -242,12 +209,19 @@ static void UART2_Init() {
 }
 
 static void UART_Log(const char* message) {
-    HAL_UART_Transmit(
-        &huart2,
-        reinterpret_cast<const uint8_t*>(message),
-        static_cast<uint16_t>(std::strlen(message)),
-        100
-    );
+    const HAL_StatusTypeDef status =
+        HAL_UART_Transmit(
+            &huart2,
+            reinterpret_cast<const uint8_t*>(message),
+            static_cast<uint16_t>(
+                std::strlen(message)
+            ),
+            100
+        );
+
+    if (status != HAL_OK) {
+        ++uartErrorCount;
+    }
 }
 
 static void TIM2_Init() {
@@ -340,120 +314,6 @@ static void ADC1_Init() {
     HAL_NVIC_EnableIRQ(ADC_IRQn);
 }
 
-static bool ADC_Read(uint16_t& value) {
-    if (HAL_ADC_Start(&hadc1) != HAL_OK) {
-        return false;
-    }
-
-    if (HAL_ADC_PollForConversion(&hadc1, 10) != HAL_OK) {
-        HAL_ADC_Stop(&hadc1);
-        return false;
-    }
-
-    value = static_cast<uint16_t>(HAL_ADC_GetValue(&hadc1));
-
-    return HAL_ADC_Stop(&hadc1) == HAL_OK;
-}
-
-static bool ADC_ReadInjected(uint16_t& value) {
-    if (HAL_ADCEx_InjectedStart(&hadc1) != HAL_OK) {
-        return false;
-    }
-
-    if (HAL_ADCEx_InjectedPollForConversion(
-            &hadc1,
-            10
-        ) != HAL_OK) {
-
-        HAL_ADCEx_InjectedStop(&hadc1);
-        return false;
-    }
-
-    value = static_cast<uint16_t>(
-        HAL_ADCEx_InjectedGetValue(
-            &hadc1,
-            ADC_INJECTED_RANK_1
-        )
-    );
-
-    return HAL_ADCEx_InjectedStop(&hadc1) == HAL_OK;
-}
-
-static void LED_Set(bool enabled) {
-    HAL_GPIO_WritePin(
-        LED_PORT,
-        LED_PIN,
-        enabled ? GPIO_PIN_SET : GPIO_PIN_RESET
-    );
-}
-
-static uint16_t SMA_Update(uint16_t value) {
-    smaSum -= smaBuffer[smaIndex];
-    smaBuffer[smaIndex] = value;
-    smaSum += value;
-    smaIndex = (smaIndex + 1) % SMA_WINDOW_SIZE;
-
-    if (smaCount < SMA_WINDOW_SIZE) {
-        ++smaCount;
-    }
-
-    return static_cast<uint16_t>(smaSum / smaCount);
-}
-
-static bool Hysteresis_Update(uint16_t value) {
-    if (lightEnabled) {
-        if (value >= LIGHT_OFF_THRESHOLD) {
-            lightEnabled = false;
-        }
-    } else {
-        if (value <= LIGHT_ON_THRESHOLD) {
-            lightEnabled = true;
-        }
-    }
-
-    return lightEnabled;
-}
-
-static void Light_Process(uint16_t adcValue) {
-    const uint16_t filteredValue = SMA_Update(adcValue);
-
-    const bool enabled = Hysteresis_Update(filteredValue);
-
-    LED_Set(enabled);
-
-    char buffer[128];
-
-    std::snprintf(
-        buffer,
-        sizeof(buffer),
-        "Raw=%4u | SMA=%4u | ON=%4u | OFF=%4u | LED=%s\r\n",
-        static_cast<unsigned>(adcValue),
-        static_cast<unsigned>(filteredValue),
-        static_cast<unsigned>(LIGHT_ON_THRESHOLD),
-        static_cast<unsigned>(LIGHT_OFF_THRESHOLD),
-        enabled ? "ON" : "OFF"
-    );
-
-    UART_Log(buffer);
-}
-
-static void ADC_Process(
-    uint16_t potentiometerRaw,
-    uint16_t vrefintRaw
-) {
-    char buffer[80];
-
-    std::snprintf(
-        buffer,
-        sizeof(buffer),
-        "Regular=%4u | Injected=%4u\r\n",
-        static_cast<unsigned>(potentiometerRaw),
-        static_cast<unsigned>(vrefintRaw)
-    );
-
-    UART_Log(buffer);
-}
-
 static uint32_t DivideRounded(
     uint64_t numerator,
     uint64_t denominator
@@ -464,12 +324,13 @@ static uint32_t DivideRounded(
     );
 }
 
-static uint32_t ADC_RawToManualMv(
+static uint32_t ADC_RawToManualMvX10(
     uint16_t raw
 ) {
     return DivideRounded(
         static_cast<uint64_t>(raw) *
-            VDDA_NOMINAL_MV,
+            VDDA_NOMINAL_MV *
+            VOLTAGE_SCALE,
         ADC_MAX_RAW
     );
 }
@@ -485,7 +346,7 @@ static uint32_t VDDA_CalculateMv(
     );
 }
 
-static uint32_t ADC_RawToCompensatedMv(
+static uint32_t ADC_RawToCompensatedMvX10(
     uint16_t raw,
     uint16_t calibration,
     uint16_t vrefintRaw
@@ -493,7 +354,8 @@ static uint32_t ADC_RawToCompensatedMv(
     const uint64_t numerator =
         static_cast<uint64_t>(raw) *
         VDDA_CAL_MV *
-        calibration;
+        calibration *
+        VOLTAGE_SCALE;
 
     const uint64_t denominator =
         static_cast<uint64_t>(ADC_MAX_RAW) *
@@ -520,6 +382,139 @@ static uint32_t ADC_CalculateErrorX100(
     );
 }
 
+static void ADC_ProcessMeasurement(
+    const ADCMeasurement& measurement,
+    uint16_t calibration
+) {
+    if (measurement.vrefintRaw == 0U) {
+        UART_Log("[ERROR] Invalid VREFINT RAW\r\n");
+        return;
+    }
+
+    const uint32_t manualMvX10 =
+        ADC_RawToManualMvX10(
+            measurement.potentiometerRaw
+        );
+
+    const uint32_t compensatedMvX10 =
+        ADC_RawToCompensatedMvX10(
+            measurement.potentiometerRaw,
+            calibration,
+            measurement.vrefintRaw
+        );
+
+    const uint32_t errorX100 =
+        ADC_CalculateErrorX100(
+            calibration,
+            measurement.vrefintRaw
+        );
+
+    char errorText[24];
+
+    if (measurement.potentiometerRaw == 0U) {
+        std::snprintf(
+            errorText,
+            sizeof(errorText),
+            "N/A"
+        );
+    } else {
+        std::snprintf(
+            errorText,
+            sizeof(errorText),
+            "%lu.%02lu",
+            static_cast<unsigned long>(
+                errorX100 / 100U
+            ),
+            static_cast<unsigned long>(
+                errorX100 % 100U
+            )
+        );
+    }
+
+    char buffer[256];
+
+    if constexpr (DIAGNOSTIC_OUTPUT) {
+        const uint32_t vddaMv =
+            VDDA_CalculateMv(
+                calibration,
+                measurement.vrefintRaw
+            );
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "Seq=%lu | RAW=%4u | VREF=%4u"
+            " | VDDA=%lu mV"
+            " | Manual=%lu.%lu mV"
+            " | Cali=%lu.%lu mV"
+            " | Error=%s"
+            " | Dropped=%lu"
+            " | PairErrors=%lu"
+            " | ADC Errors=%lu"
+            " | UART Errors=%lu\r\n",
+            static_cast<unsigned long>(
+                measurement.sequence
+            ),
+            static_cast<unsigned>(
+                measurement.potentiometerRaw
+            ),
+            static_cast<unsigned>(
+                measurement.vrefintRaw
+            ),
+            static_cast<unsigned long>(vddaMv),
+            static_cast<unsigned long>(
+                manualMvX10 / 10U
+            ),
+            static_cast<unsigned long>(
+                manualMvX10 % 10U
+            ),
+            static_cast<unsigned long>(
+                compensatedMvX10 / 10U
+            ),
+            static_cast<unsigned long>(
+                compensatedMvX10 % 10U
+            ),
+            errorText,
+            static_cast<unsigned long>(
+                adcDroppedCount
+            ),
+            static_cast<unsigned long>(
+                adcPairingErrorCount
+            ),
+            static_cast<unsigned long>(
+                adcErrorCount
+            ),
+            static_cast<unsigned long>(
+                uartErrorCount
+            )
+        );
+    } else {
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "%4u    %10lu.%lu    %10lu.%lu    %8s\r\n",
+            static_cast<unsigned>(
+                measurement.potentiometerRaw
+            ),
+            static_cast<unsigned long>(
+                manualMvX10 / 10U
+            ),
+            static_cast<unsigned long>(
+                manualMvX10 % 10U
+            ),
+            static_cast<unsigned long>(
+                compensatedMvX10 / 10U
+            ),
+            static_cast<unsigned long>(
+                compensatedMvX10 % 10U
+            ),
+            errorText
+        );
+    }
+
+    UART_Log(buffer);
+}
+
 int main() {
     HAL_Init();
 
@@ -535,9 +530,6 @@ int main() {
         Error_Handler();
     }
 
-    ADC1_Init();
-    TIM2_Init();
-
     char startupBuffer[80];
 
     std::snprintf(
@@ -550,7 +542,27 @@ int main() {
 
     UART_Log(startupBuffer);
 
-    UART_Log("D06.1 - Direct Voltage Compensation\r\n");
+    UART_Log("Advanced ADC Application\r\n");
+    UART_Log("D07.2 - Final Application\r\n");
+
+    UART_Log("ADC resolution: 12 bit\r\n");
+    UART_Log("Nominal VDDA: 3300 mV\r\n");
+    UART_Log("Sampling frequency: 10 Hz (nominal)\r\n");
+    UART_Log("Trigger: TIM2 TRGO\r\n");
+    UART_Log("Regular: Potentiometer (PA7)\r\n");
+    UART_Log("Injected: VREFINT (JAUTO)\r\n");
+    UART_Log("Acquisition: Interrupt-driven\r\n");
+    UART_Log("Attenuation: N/A\r\n\r\n");
+
+    if constexpr (!DIAGNOSTIC_OUTPUT) {
+        UART_Log(
+            " RAW    U_manual(mV)    U_cali(mV)    Error(%)\r\n"
+            "---------------------------------------------\r\n"
+        );
+    }
+
+    ADC1_Init();
+    TIM2_Init();
 
     // Arm injected conversion interrupt.
     if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) {
@@ -567,91 +579,14 @@ int main() {
         Error_Handler();
     }
 
-    uint32_t previousTick = HAL_GetTick();
-
     while (true) {
         ADCMeasurement measurement = {};
 
-        if (!ADC_TryReadMeasurement(measurement)) {
-            continue;
-        }
-
-        if (measurement.vrefintRaw == 0U) {
-            UART_Log("[ERROR] Invalid VREFINT RAW\r\n");
-            continue;
-        }
-
-        const uint32_t vddaMv =
-            VDDA_CalculateMv(
-                vrefintCalibration,
-                measurement.vrefintRaw
-            );
-
-        const uint32_t manualMv =
-            ADC_RawToManualMv(
-                measurement.potentiometerRaw
-            );
-
-        const uint32_t compensatedMv =
-            ADC_RawToCompensatedMv(
-                measurement.potentiometerRaw,
-                vrefintCalibration,
-                measurement.vrefintRaw
-            );
-
-        const uint32_t errorX100 =
-            ADC_CalculateErrorX100(
-                vrefintCalibration,
-                measurement.vrefintRaw
-            );
-
-        char errorText[24];
-
-        if (measurement.potentiometerRaw == 0U) {
-            std::snprintf(
-                errorText,
-                sizeof(errorText),
-                "N/A"
-            );
-        } else {
-            std::snprintf(
-                errorText,
-                sizeof(errorText),
-                "%lu.%02lu%%",
-                static_cast<unsigned long>(
-                    errorX100 / 100U
-                ),
-                static_cast<unsigned long>(
-                    errorX100 % 100U
-                )
+        if (ADC_TryReadMeasurement(measurement)) {
+            ADC_ProcessMeasurement(
+                measurement,
+                vrefintCalibration
             );
         }
-
-        char buffer[192];
-
-        std::snprintf(
-            buffer,
-            sizeof(buffer),
-            "Seq=%lu | RAW=%4u | VREF=%4u"
-            " | VDDA=%lu mV"
-            " | Manual=%4lu mV"
-            " | Cali=%4lu mV"
-            " | Error=%s\r\n",
-            static_cast<unsigned long>(
-                measurement.sequence
-            ),
-            static_cast<unsigned>(
-                measurement.potentiometerRaw
-            ),
-            static_cast<unsigned>(
-                measurement.vrefintRaw
-            ),
-            static_cast<unsigned long>(vddaMv),
-            static_cast<unsigned long>(manualMv),
-            static_cast<unsigned long>(compensatedMv),
-            errorText
-        );
-
-        UART_Log(buffer);
     }
 }
