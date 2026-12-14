@@ -33,6 +33,13 @@ static uint32_t smaSum = 0;
 static uint16_t smaIndex = 0;
 static uint16_t smaCount = 0;
 
+static constexpr uint32_t ADC_MAX_RAW = 4095U;
+static constexpr uint32_t VDDA_NOMINAL_MV = 3300U;
+static constexpr uint32_t VDDA_CAL_MV = 3300U;
+
+static constexpr uintptr_t VREFINT_CAL_ADDRESS =
+    0x1FFF7A2AU;
+    
 struct ADCMeasurement {
     uint16_t potentiometerRaw;
     uint16_t vrefintRaw;
@@ -175,6 +182,12 @@ static bool ADC_TryReadMeasurement(
     __set_PRIMASK(primask);
 
     return true;
+}
+
+static uint16_t VREFINT_ReadCalibration() {
+    return *reinterpret_cast<const volatile uint16_t*>(
+        VREFINT_CAL_ADDRESS
+    );
 }
 
 static void GPIO_Init() {
@@ -441,16 +454,103 @@ static void ADC_Process(
     UART_Log(buffer);
 }
 
+static uint32_t DivideRounded(
+    uint64_t numerator,
+    uint64_t denominator
+) {
+    return static_cast<uint32_t>(
+        (numerator + denominator / 2U) /
+        denominator
+    );
+}
+
+static uint32_t ADC_RawToManualMv(
+    uint16_t raw
+) {
+    return DivideRounded(
+        static_cast<uint64_t>(raw) *
+            VDDA_NOMINAL_MV,
+        ADC_MAX_RAW
+    );
+}
+
+static uint32_t VDDA_CalculateMv(
+    uint16_t calibration,
+    uint16_t vrefintRaw
+) {
+    return DivideRounded(
+        static_cast<uint64_t>(VDDA_CAL_MV) *
+            calibration,
+        vrefintRaw
+    );
+}
+
+static uint32_t ADC_RawToCompensatedMv(
+    uint16_t raw,
+    uint16_t calibration,
+    uint16_t vrefintRaw
+) {
+    const uint64_t numerator =
+        static_cast<uint64_t>(raw) *
+        VDDA_CAL_MV *
+        calibration;
+
+    const uint64_t denominator =
+        static_cast<uint64_t>(ADC_MAX_RAW) *
+        vrefintRaw;
+
+    return DivideRounded(
+        numerator,
+        denominator
+    );
+}
+
+static uint32_t ADC_CalculateErrorX100(
+    uint16_t calibration,
+    uint16_t vrefintRaw
+) {
+    const uint32_t difference =
+        vrefintRaw >= calibration
+            ? vrefintRaw - calibration
+            : calibration - vrefintRaw;
+
+    return DivideRounded(
+        static_cast<uint64_t>(difference) * 10000U,
+        calibration
+    );
+}
+
 int main() {
     HAL_Init();
 
     GPIO_Init();
     UART2_Init();
+
+    const uint16_t vrefintCalibration =
+        VREFINT_ReadCalibration();
+
+    if (vrefintCalibration == 0U ||
+        vrefintCalibration > ADC_MAX_RAW) {
+        UART_Log("[ERROR] Invalid VREFINT_CAL\r\n");
+        Error_Handler();
+    }
+
     ADC1_Init();
     TIM2_Init();
 
-    UART_Log("\r\nAdvanced ADC Application\r\n");
-    UART_Log("D05.1 - Measurement Mailbox\r\n");
+    char startupBuffer[80];
+
+    std::snprintf(
+        startupBuffer,
+        sizeof(startupBuffer),
+        "VREFINT_CAL=%u (0x%04X)\r\n",
+        static_cast<unsigned>(vrefintCalibration),
+        static_cast<unsigned>(vrefintCalibration)
+    );
+
+    UART_Log(startupBuffer);
+
+    UART_Log("D06.1 - Direct Voltage Compensation\r\n");
 
     // Arm injected conversion interrupt.
     if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) {
@@ -476,14 +576,67 @@ int main() {
             continue;
         }
 
-        char buffer[160];
+        if (measurement.vrefintRaw == 0U) {
+            UART_Log("[ERROR] Invalid VREFINT RAW\r\n");
+            continue;
+        }
+
+        const uint32_t vddaMv =
+            VDDA_CalculateMv(
+                vrefintCalibration,
+                measurement.vrefintRaw
+            );
+
+        const uint32_t manualMv =
+            ADC_RawToManualMv(
+                measurement.potentiometerRaw
+            );
+
+        const uint32_t compensatedMv =
+            ADC_RawToCompensatedMv(
+                measurement.potentiometerRaw,
+                vrefintCalibration,
+                measurement.vrefintRaw
+            );
+
+        const uint32_t errorX100 =
+            ADC_CalculateErrorX100(
+                vrefintCalibration,
+                measurement.vrefintRaw
+            );
+
+        char errorText[24];
+
+        if (measurement.potentiometerRaw == 0U) {
+            std::snprintf(
+                errorText,
+                sizeof(errorText),
+                "N/A"
+            );
+        } else {
+            std::snprintf(
+                errorText,
+                sizeof(errorText),
+                "%lu.%02lu%%",
+                static_cast<unsigned long>(
+                    errorX100 / 100U
+                ),
+                static_cast<unsigned long>(
+                    errorX100 % 100U
+                )
+            );
+        }
+
+        char buffer[192];
 
         std::snprintf(
             buffer,
             sizeof(buffer),
-            "Seq=%lu | Regular=%4u | Injected=%4u"
-            " | Dropped=%lu | PairErrors=%lu"
-            " | ADC Errors=%lu\r\n",
+            "Seq=%lu | RAW=%4u | VREF=%4u"
+            " | VDDA=%lu mV"
+            " | Manual=%4lu mV"
+            " | Cali=%4lu mV"
+            " | Error=%s\r\n",
             static_cast<unsigned long>(
                 measurement.sequence
             ),
@@ -493,15 +646,10 @@ int main() {
             static_cast<unsigned>(
                 measurement.vrefintRaw
             ),
-            static_cast<unsigned long>(
-                adcDroppedCount
-            ),
-            static_cast<unsigned long>(
-                adcPairingErrorCount
-            ),
-            static_cast<unsigned long>(
-                adcErrorCount
-            )
+            static_cast<unsigned long>(vddaMv),
+            static_cast<unsigned long>(manualMv),
+            static_cast<unsigned long>(compensatedMv),
+            errorText
         );
 
         UART_Log(buffer);
