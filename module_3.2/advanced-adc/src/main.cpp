@@ -149,7 +149,7 @@ static void ADC1_Init() {
     hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
     hadc1.Init.NbrOfConversion = 1;
     hadc1.Init.DMAContinuousRequests = DISABLE;
-    hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+    hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;
 
     if (HAL_ADC_Init(&hadc1) != HAL_OK) {
         Error_Handler();
@@ -176,7 +176,7 @@ static void ADC1_Init() {
     injected.InjectedNbrOfConversion = 1;
 
     injected.InjectedDiscontinuousConvMode = DISABLE;
-    injected.AutoInjectedConv = DISABLE;
+    injected.AutoInjectedConv = ENABLE;
 
     injected.ExternalTrigInjecConvEdge =
         ADC_EXTERNALTRIGINJECCONVEDGE_NONE;
@@ -315,14 +315,14 @@ int main() {
     TIM2_Init();
 
     UART_Log("\r\nAdvanced ADC Application\r\n");
-    UART_Log("D03.2 - Regular Hardware Trigger\r\n");
+    UART_Log("D03.3 - Automatic Injected Conversion\r\n");
 
-    // Enable ADC and arm the hardware trigger.
+    // Enable ADC and arm the regular hardware trigger.
     if (HAL_ADC_Start(&hadc1) != HAL_OK) {
         Error_Handler();
     }
 
-    // Start periodic hardware trigger generation.
+    // Start periodic trigger generation.
     if (HAL_TIM_Base_Start(&htim2) != HAL_OK) {
         Error_Handler();
     }
@@ -330,31 +330,52 @@ int main() {
     uint32_t previousTick = HAL_GetTick();
 
     while (true) {
+        // Wait for regular conversion.
         if (HAL_ADC_PollForConversion(
                 &hadc1,
                 200
             ) != HAL_OK) {
 
-            UART_Log("[ERROR] ADC conversion timeout\r\n");
+            UART_Log("[ERROR] Regular conversion timeout\r\n");
             continue;
         }
 
-        const uint16_t raw = static_cast<uint16_t>(
-            HAL_ADC_GetValue(&hadc1)
-        );
+        const uint16_t potentiometerRaw =
+            static_cast<uint16_t>(
+                HAL_ADC_GetValue(&hadc1)
+            );
+
+        // Wait for automatic injected conversion.
+        if (HAL_ADCEx_InjectedPollForConversion(
+                &hadc1,
+                10
+            ) != HAL_OK) {
+
+            UART_Log("[ERROR] Injected conversion timeout\r\n");
+            continue;
+        }
+
+        const uint16_t vrefintRaw =
+            static_cast<uint16_t>(
+                HAL_ADCEx_InjectedGetValue(
+                    &hadc1,
+                    ADC_INJECTED_RANK_1
+                )
+            );
 
         const uint32_t now = HAL_GetTick();
         const uint32_t dt = now - previousTick;
 
         previousTick = now;
 
-        char buffer[80];
+        char buffer[96];
 
         std::snprintf(
             buffer,
             sizeof(buffer),
-            "Regular=%4u | dt=%lu ms\r\n",
-            static_cast<unsigned>(raw),
+            "Regular=%4u | Injected=%4u | dt=%lu ms\r\n",
+            static_cast<unsigned>(potentiometerRaw),
+            static_cast<unsigned>(vrefintRaw),
             static_cast<unsigned long>(dt)
         );
 
