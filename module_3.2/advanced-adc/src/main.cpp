@@ -33,6 +33,23 @@ static uint32_t smaSum = 0;
 static uint16_t smaIndex = 0;
 static uint16_t smaCount = 0;
 
+struct ADCMeasurement {
+    uint16_t potentiometerRaw;
+    uint16_t vrefintRaw;
+    uint32_t sequence;
+};
+
+static volatile ADCMeasurement adcMailbox = {};
+
+static volatile bool adcMeasurementReady = false;
+
+static volatile uint16_t adcPendingRegularRaw = 0;
+static volatile bool adcRegularPending = false;
+
+static volatile uint32_t adcPublishedCount = 0;
+static volatile uint32_t adcDroppedCount = 0;
+static volatile uint32_t adcPairingErrorCount = 0;
+
 // Diagnostic variables
 static volatile uint16_t adcRegularRaw = 0;
 static volatile uint16_t adcInjectedRaw = 0;
@@ -65,11 +82,19 @@ extern "C" void HAL_ADC_ConvCpltCallback(
         return;
     }
 
-    adcRegularRaw = static_cast<uint16_t>(
+    const uint16_t raw = static_cast<uint16_t>(
         HAL_ADC_GetValue(hadc)
     );
 
+    adcRegularRaw = raw;
     ++adcRegularCount;
+
+    if (adcRegularPending) {
+        ++adcPairingErrorCount;
+    }
+
+    adcPendingRegularRaw = raw;
+    adcRegularPending = true;
 }
 
 extern "C" void HAL_ADCEx_InjectedConvCpltCallback(
@@ -79,14 +104,35 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(
         return;
     }
 
-    adcInjectedRaw = static_cast<uint16_t>(
+    const uint16_t raw = static_cast<uint16_t>(
         HAL_ADCEx_InjectedGetValue(
             hadc,
             ADC_INJECTED_RANK_1
         )
     );
 
+    adcInjectedRaw = raw;
     ++adcInjectedCount;
+
+    if (!adcRegularPending) {
+        ++adcPairingErrorCount;
+        return;
+    }
+
+    adcRegularPending = false;
+
+    if (adcMeasurementReady) {
+        ++adcDroppedCount;
+    }
+
+    adcMailbox.potentiometerRaw =
+        adcPendingRegularRaw;
+
+    adcMailbox.vrefintRaw = raw;
+
+    adcMailbox.sequence = ++adcPublishedCount;
+
+    adcMeasurementReady = true;
 }
 
 extern "C" void HAL_ADC_ErrorCallback(
@@ -98,6 +144,37 @@ extern "C" void HAL_ADC_ErrorCallback(
 
     adcLastError = HAL_ADC_GetError(hadc);
     ++adcErrorCount;
+
+    adcRegularPending = false;
+    adcMeasurementReady = false;
+}
+
+static bool ADC_TryReadMeasurement(
+    ADCMeasurement& measurement
+) {
+    const uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+
+    if (!adcMeasurementReady) {
+        __set_PRIMASK(primask);
+        return false;
+    }
+
+    measurement.potentiometerRaw =
+        adcMailbox.potentiometerRaw;
+
+    measurement.vrefintRaw =
+        adcMailbox.vrefintRaw;
+
+    measurement.sequence =
+        adcMailbox.sequence;
+
+    adcMeasurementReady = false;
+
+    __set_PRIMASK(primask);
+
+    return true;
 }
 
 static void GPIO_Init() {
@@ -373,7 +450,7 @@ int main() {
     TIM2_Init();
 
     UART_Log("\r\nAdvanced ADC Application\r\n");
-    UART_Log("D04.1 - ADC Interrupts\r\n");
+    UART_Log("D05.1 - Measurement Mailbox\r\n");
 
     // Arm injected conversion interrupt.
     if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) {
@@ -393,26 +470,40 @@ int main() {
     uint32_t previousTick = HAL_GetTick();
 
     while (true) {
-        const uint32_t now = HAL_GetTick();
+        ADCMeasurement measurement = {};
 
-        if (now - previousTick >= 1000U) {
-            previousTick = now;
-
-            char buffer[160];
-
-            std::snprintf(
-                buffer,
-                sizeof(buffer),
-                "Regular=%4u | Injected=%4u"
-                " | R=%lu | J=%lu | Errors=%lu\r\n",
-                static_cast<unsigned>(adcRegularRaw),
-                static_cast<unsigned>(adcInjectedRaw),
-                static_cast<unsigned long>(adcRegularCount),
-                static_cast<unsigned long>(adcInjectedCount),
-                static_cast<unsigned long>(adcErrorCount)
-            );
-
-            UART_Log(buffer);
+        if (!ADC_TryReadMeasurement(measurement)) {
+            continue;
         }
+
+        char buffer[160];
+
+        std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "Seq=%lu | Regular=%4u | Injected=%4u"
+            " | Dropped=%lu | PairErrors=%lu"
+            " | ADC Errors=%lu\r\n",
+            static_cast<unsigned long>(
+                measurement.sequence
+            ),
+            static_cast<unsigned>(
+                measurement.potentiometerRaw
+            ),
+            static_cast<unsigned>(
+                measurement.vrefintRaw
+            ),
+            static_cast<unsigned long>(
+                adcDroppedCount
+            ),
+            static_cast<unsigned long>(
+                adcPairingErrorCount
+            ),
+            static_cast<unsigned long>(
+                adcErrorCount
+            )
+        );
+
+        UART_Log(buffer);
     }
 }
