@@ -22,8 +22,10 @@ static ADC_HandleTypeDef hadc1{};
 static void ADC1_Init();
 
 static TIM_HandleTypeDef htim5{};
+static TIM_HandleTypeDef htim2{};
 
 static void TIM5_Init();
+static void TIM2_Encoder_Init();
 
 extern "C" void SysTick_Handler() {
     HAL_IncTick();
@@ -212,6 +214,50 @@ static ADCSnapshot ADC_GetSnapshot() {
     return snapshot;
 }
 
+static int32_t Encoder_CalculateDelta(
+    uint32_t current,
+    uint32_t previous)
+{
+    const uint32_t difference = current - previous;
+
+    if (difference <= 0x7FFFFFFFU) {
+        return static_cast<int32_t>(difference);
+    }
+
+    return static_cast<int32_t>(
+        static_cast<int64_t>(difference) -
+        0x100000000LL
+    );
+}
+
+static constexpr int32_t ENCODER_COUNTS_PER_DETENT = 4;
+
+static uint32_t encoderPreviousCounter = 0;
+static int64_t encoderPositionCounts = 0;
+
+static void Encoder_PositionInit() {
+    encoderPreviousCounter =
+        __HAL_TIM_GET_COUNTER(&htim2);
+
+    encoderPositionCounts = 0;
+}
+
+static int32_t Encoder_Update() {
+    const uint32_t current =
+        __HAL_TIM_GET_COUNTER(&htim2);
+
+    const int32_t delta = Encoder_CalculateDelta(
+        current,
+        encoderPreviousCounter
+    );
+
+    encoderPreviousCounter = current;
+
+    encoderPositionCounts += delta;
+
+    return delta;
+}
+
 int main() {
     if (HAL_Init() != HAL_OK) {
         Error_Handler();
@@ -223,11 +269,12 @@ int main() {
     Headlights_Init();
     ADC1_Init();
     TIM5_Init();
+    TIM2_Encoder_Init();
 
     UART_Write("\r\n");
     UART_Write("================================\r\n");
     UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S02.7 - Automatic Headlights\r\n");
+    UART_Write("AC-S03.6 - Encoder Position Tracking\r\n");
     UART_Write("================================\r\n");
 
     // Arm ADC for external triggering.
@@ -241,6 +288,14 @@ int main() {
             TIM_CHANNEL_1) != HAL_OK) {
         Error_Handler();
     }
+
+    if (HAL_TIM_Encoder_Start(
+        &htim2,
+        TIM_CHANNEL_ALL) != HAL_OK) {
+        Error_Handler();
+    }
+    
+    Encoder_PositionInit();
 
     char buffer[256];
 
@@ -308,53 +363,88 @@ int main() {
 
             lastSampleCount = snapshot.samples;
 
-        std::snprintf(
-            buffer,
-            sizeof(buffer),
+            std::snprintf(
+                buffer,
+                sizeof(buffer),
 
-            "[ADC] Raw=%lu | SMA=%lu | "
-            "LED=%s | ON=%lu | OFF=%lu | "
-            "RX=%lu | Processed=%lu | Samples=%lu | "
-            "Pending=%lu | Drop=%lu | "
-            "OVR=%lu | ERR=%lu\r\n",
+                "[ADC] Raw=%lu | SMA=%lu | "
+                "LED=%s | ON=%lu | OFF=%lu | "
+                "RX=%lu | Processed=%lu | Samples=%lu | "
+                "Pending=%lu | Drop=%lu | "
+                "OVR=%lu | ERR=%lu\r\n",
 
-            static_cast<unsigned long>(
-                adcProcessedRaw
-            ),
-            static_cast<unsigned long>(
-                ldrFilteredRaw
-            ),
+                static_cast<unsigned long>(
+                    adcProcessedRaw
+                ),
+                static_cast<unsigned long>(
+                    ldrFilteredRaw
+                ),
 
-            headlightsEnabled ? "ON" : "OFF",
+                headlightsEnabled ? "ON" : "OFF",
 
-            static_cast<unsigned long>(
-                headlightsOnCount
-            ),
-            static_cast<unsigned long>(
-                headlightsOffCount
-            ),
-            static_cast<unsigned long>(
-                snapshot.samples
-            ),
-            static_cast<unsigned long>(
-                adcProcessedCount
-            ),
-            static_cast<unsigned long>(
-                samplesPerInterval
-            ),
-            static_cast<unsigned long>(
-                snapshot.bufferPending
-            ),
-            static_cast<unsigned long>(
-                snapshot.bufferDrops
-            ),
-            static_cast<unsigned long>(
-                snapshot.overruns
-            ),
-            static_cast<unsigned long>(
-                snapshot.errors
-            )
-        );
+                static_cast<unsigned long>(
+                    headlightsOnCount
+                ),
+                static_cast<unsigned long>(
+                    headlightsOffCount
+                ),
+                static_cast<unsigned long>(
+                    snapshot.samples
+                ),
+                static_cast<unsigned long>(
+                    adcProcessedCount
+                ),
+                static_cast<unsigned long>(
+                    samplesPerInterval
+                ),
+                static_cast<unsigned long>(
+                    snapshot.bufferPending
+                ),
+                static_cast<unsigned long>(
+                    snapshot.bufferDrops
+                ),
+                static_cast<unsigned long>(
+                    snapshot.overruns
+                ),
+                static_cast<unsigned long>(
+                    snapshot.errors
+                )
+            );
+
+            UART_Write(buffer);
+        }
+
+        const int32_t encoderDelta = Encoder_Update();
+
+        if (encoderDelta != 0) {
+
+            const int64_t detents =
+                encoderPositionCounts /
+                ENCODER_COUNTS_PER_DETENT;
+
+            const int64_t remainder =
+                encoderPositionCounts %
+                ENCODER_COUNTS_PER_DETENT;
+
+            std::snprintf(
+                buffer,
+                sizeof(buffer),
+                "[ENC] CNT=%lu | Delta=%ld | "
+                "Position=%ld | Detents=%ld | "
+                "Remainder=%ld\r\n",
+
+                static_cast<unsigned long>(
+                    encoderPreviousCounter),
+
+                static_cast<long>(encoderDelta),
+
+                static_cast<long>(
+                    encoderPositionCounts),
+
+                static_cast<long>(detents),
+
+                static_cast<long>(remainder)
+            );
 
             UART_Write(buffer);
         }
@@ -585,6 +675,54 @@ static void TIM5_Init() {
             TIM_CHANNEL_1) != HAL_OK) {
         Error_Handler();
     }
+}
+
+static void TIM2_Encoder_Init() {
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_TIM2_CLK_ENABLE();
+
+    GPIO_InitTypeDef gpio{};
+
+    gpio.Pin = GPIO_PIN_15;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_PULLUP;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = GPIO_AF1_TIM2;
+
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    gpio.Pin = GPIO_PIN_3;
+
+    HAL_GPIO_Init(GPIOB, &gpio);
+
+    htim2.Instance = TIM2;
+    htim2.Init.Prescaler = 0;
+    htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim2.Init.Period = 0xFFFFFFFFU;
+    htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim2.Init.AutoReloadPreload =
+        TIM_AUTORELOAD_PRELOAD_DISABLE;
+
+    TIM_Encoder_InitTypeDef encoder{};
+
+    encoder.EncoderMode = TIM_ENCODERMODE_TI12;
+
+    encoder.IC1Polarity = TIM_ICPOLARITY_RISING;
+    encoder.IC1Selection = TIM_ICSELECTION_DIRECTTI;
+    encoder.IC1Prescaler = TIM_ICPSC_DIV1;
+    encoder.IC1Filter = 15U;
+
+    encoder.IC2Polarity = TIM_ICPOLARITY_RISING;
+    encoder.IC2Selection = TIM_ICSELECTION_DIRECTTI;
+    encoder.IC2Prescaler = TIM_ICPSC_DIV1;
+    encoder.IC2Filter = 15U;
+
+    if (HAL_TIM_Encoder_Init(&htim2, &encoder) != HAL_OK) {
+        Error_Handler();
+    }
+
+    __HAL_TIM_SET_COUNTER(&htim2, 1000U);
 }
 
 extern "C" void ADC_IRQHandler() {
