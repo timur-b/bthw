@@ -23,9 +23,11 @@ static void ADC1_Init();
 
 static TIM_HandleTypeDef htim5{};
 static TIM_HandleTypeDef htim2{};
+static TIM_HandleTypeDef htim3{};
 
 static void TIM5_Init();
 static void TIM2_Encoder_Init();
+static void TIM3_PWM_Init();
 
 extern "C" void SysTick_Handler() {
     HAL_IncTick();
@@ -258,6 +260,85 @@ static int32_t Encoder_Update() {
     return delta;
 }
 
+static constexpr uint32_t SERVO_PWM_PSC = 99U;
+static constexpr uint32_t SERVO_PWM_ARR = 19999U;
+
+static constexpr uint16_t SERVO_MIN_PULSE_US = 1000U;
+static constexpr uint16_t SERVO_MAX_PULSE_US = 2000U;
+static constexpr uint16_t SERVO_NEUTRAL_PULSE_US = 1500U;
+
+static_assert(
+    SERVO_MIN_PULSE_US < SERVO_NEUTRAL_PULSE_US &&
+    SERVO_NEUTRAL_PULSE_US < SERVO_MAX_PULSE_US,
+    "Invalid servo pulse range"
+);
+
+static constexpr uint16_t MIRROR_FOLDED_PULSE_US =
+    SERVO_MAX_PULSE_US;
+
+static constexpr uint16_t MIRROR_DEPLOYED_PULSE_US =
+    SERVO_MIN_PULSE_US;
+
+static constexpr int32_t MIRROR_STEP_US = 20;
+
+static uint16_t mirrorTargetPulseUs =
+    SERVO_NEUTRAL_PULSE_US;
+
+static int32_t mirrorEncoderRemainder = 0;
+
+static void Servo_SetPulseWidthUs(uint16_t pulseUs);
+
+static int32_t Mirror_ExtractDetents(int32_t delta) {
+    const int64_t accumulated =
+        static_cast<int64_t>(mirrorEncoderRemainder) +
+        delta;
+
+    const int32_t detents = static_cast<int32_t>(
+        accumulated / ENCODER_COUNTS_PER_DETENT
+    );
+
+    mirrorEncoderRemainder = static_cast<int32_t>(
+        accumulated % ENCODER_COUNTS_PER_DETENT
+    );
+
+    return detents;
+}
+
+static bool Mirror_Update(int32_t encoderDelta) {
+    const int32_t detents =
+        Mirror_ExtractDetents(encoderDelta);
+
+    if (detents == 0) {
+        return false;
+    }
+
+    int64_t requestedPulseUs =
+        static_cast<int64_t>(mirrorTargetPulseUs) +
+        static_cast<int64_t>(detents) *
+        MIRROR_STEP_US;
+
+    if (requestedPulseUs < SERVO_MIN_PULSE_US) {
+        requestedPulseUs = SERVO_MIN_PULSE_US;
+    }
+
+    if (requestedPulseUs > SERVO_MAX_PULSE_US) {
+        requestedPulseUs = SERVO_MAX_PULSE_US;
+    }
+
+    const uint16_t newPulseUs =
+        static_cast<uint16_t>(requestedPulseUs);
+
+    if (newPulseUs == mirrorTargetPulseUs) {
+        return false;
+    }
+
+    mirrorTargetPulseUs = newPulseUs;
+
+    Servo_SetPulseWidthUs(mirrorTargetPulseUs);
+
+    return true;
+}
+
 int main() {
     if (HAL_Init() != HAL_OK) {
         Error_Handler();
@@ -270,11 +351,12 @@ int main() {
     ADC1_Init();
     TIM5_Init();
     TIM2_Encoder_Init();
+    TIM3_PWM_Init();
 
     UART_Write("\r\n");
     UART_Write("================================\r\n");
     UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S03.6 - Encoder Position Tracking\r\n");
+    UART_Write("AC-S04.6 - Encoder-to-Servo Position Control\r\n");
     UART_Write("================================\r\n");
 
     // Arm ADC for external triggering.
@@ -296,6 +378,20 @@ int main() {
     }
     
     Encoder_PositionInit();
+
+    if (HAL_TIM_PWM_Start(
+        &htim3,
+        TIM_CHANNEL_1) != HAL_OK) {
+
+        Error_Handler();
+    }
+
+    Servo_SetPulseWidthUs(SERVO_NEUTRAL_PULSE_US);
+
+    UART_Write(
+        "[SERVO] TIM3 PWM started | "
+        "Frequency=50 Hz | Pulse=1500 us\r\n"
+    );
 
     char buffer[256];
 
@@ -417,36 +513,28 @@ int main() {
         const int32_t encoderDelta = Encoder_Update();
 
         if (encoderDelta != 0) {
+            if (Mirror_Update(encoderDelta)) {
+                std::snprintf(
+                    buffer,
+                    sizeof(buffer),
+                    "[MIRROR] CNT=%lu | Position=%ld | "
+                    "Remainder=%ld | Target=%u us\r\n",
+                    static_cast<unsigned long>(
+                        encoderPreviousCounter
+                    ),
+                    static_cast<long>(
+                        encoderPositionCounts
+                    ),
+                    static_cast<long>(
+                        mirrorEncoderRemainder
+                    ),
+                    static_cast<unsigned int>(
+                        mirrorTargetPulseUs
+                    )
+                );
 
-            const int64_t detents =
-                encoderPositionCounts /
-                ENCODER_COUNTS_PER_DETENT;
-
-            const int64_t remainder =
-                encoderPositionCounts %
-                ENCODER_COUNTS_PER_DETENT;
-
-            std::snprintf(
-                buffer,
-                sizeof(buffer),
-                "[ENC] CNT=%lu | Delta=%ld | "
-                "Position=%ld | Detents=%ld | "
-                "Remainder=%ld\r\n",
-
-                static_cast<unsigned long>(
-                    encoderPreviousCounter),
-
-                static_cast<long>(encoderDelta),
-
-                static_cast<long>(
-                    encoderPositionCounts),
-
-                static_cast<long>(detents),
-
-                static_cast<long>(remainder)
-            );
-
-            UART_Write(buffer);
+                UART_Write(buffer);
+            }
         }
     }
 }
@@ -763,6 +851,68 @@ extern "C" void HAL_ADC_ErrorCallback(
     if ((error & HAL_ADC_ERROR_OVR) != 0U) {
         ++adcOverrunCount;
     }
+}
+
+static void TIM3_PWM_Init() {
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_TIM3_CLK_ENABLE();
+
+    GPIO_InitTypeDef gpio{};
+
+    gpio.Pin = GPIO_PIN_6;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = GPIO_AF2_TIM3;
+
+    HAL_GPIO_Init(GPIOA, &gpio);
+
+    htim3.Instance = TIM3;
+
+    htim3.Init.Prescaler = SERVO_PWM_PSC;
+    htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim3.Init.Period = SERVO_PWM_ARR;
+    htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim3.Init.AutoReloadPreload =
+        TIM_AUTORELOAD_PRELOAD_ENABLE;
+
+    if (HAL_TIM_PWM_Init(&htim3) != HAL_OK) {
+        Error_Handler();
+    }
+
+    TIM_OC_InitTypeDef oc{};
+
+    oc.OCMode = TIM_OCMODE_PWM1;
+    oc.Pulse = SERVO_NEUTRAL_PULSE_US;
+    oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+    oc.OCFastMode = TIM_OCFAST_DISABLE;
+
+    if (HAL_TIM_PWM_ConfigChannel(
+            &htim3,
+            &oc,
+            TIM_CHANNEL_1) != HAL_OK) {
+
+        Error_Handler();
+    }
+
+    // Transfer initial preload values before starting PWM.
+    TIM3->EGR = TIM_EGR_UG;
+}
+
+static void Servo_SetPulseWidthUs(uint16_t pulseUs) {
+    if (pulseUs < SERVO_MIN_PULSE_US) {
+        pulseUs = SERVO_MIN_PULSE_US;
+    }
+
+    if (pulseUs > SERVO_MAX_PULSE_US) {
+        pulseUs = SERVO_MAX_PULSE_US;
+    }
+
+    __HAL_TIM_SET_COMPARE(
+        &htim3,
+        TIM_CHANNEL_1,
+        pulseUs
+    );
 }
 
 static void Error_Handler() {
