@@ -102,6 +102,48 @@ static uint16_t SMA_Update(uint16_t sample) {
     );
 }
 
+// Automatic headlights controller
+
+static constexpr uint16_t HEADLIGHTS_ON_THRESHOLD =
+    2400U;
+
+static constexpr uint16_t HEADLIGHTS_OFF_THRESHOLD =
+    2600U;
+
+static_assert(
+    HEADLIGHTS_ON_THRESHOLD <
+        HEADLIGHTS_OFF_THRESHOLD,
+    "Invalid headlights hysteresis thresholds"
+);
+
+static bool headlightsEnabled = false;
+
+static uint32_t headlightsOnCount = 0;
+static uint32_t headlightsOffCount = 0;
+
+static void Headlights_Update(uint16_t filteredRaw) {
+    if (!headlightsEnabled) {
+
+        if (filteredRaw <= HEADLIGHTS_ON_THRESHOLD) {
+            headlightsEnabled = true;
+
+            Headlights_Set(true);
+
+            ++headlightsOnCount;
+        }
+
+    } else {
+
+        if (filteredRaw >= HEADLIGHTS_OFF_THRESHOLD) {
+            headlightsEnabled = false;
+
+            Headlights_Set(false);
+
+            ++headlightsOffCount;
+        }
+    }
+}
+
 static void ADC_BufferPush(uint16_t sample) {
     const uint32_t head = adcBufferHead;
 
@@ -185,7 +227,7 @@ int main() {
     UART_Write("\r\n");
     UART_Write("================================\r\n");
     UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S02.6b - LDR SMA Filter\r\n");
+    UART_Write("AC-S02.7 - Automatic Headlights\r\n");
     UART_Write("================================\r\n");
 
     // Arm ADC for external triggering.
@@ -236,6 +278,11 @@ int main() {
 
             ldrFilteredRaw = SMA_Update(sample);
 
+            // Wait until the SMA window is fully initialized.
+            if (smaCount == SMA_WINDOW_SIZE) {
+                Headlights_Update(ldrFilteredRaw);
+            }
+
             ++adcProcessedCount;
         }
 
@@ -264,8 +311,9 @@ int main() {
         std::snprintf(
             buffer,
             sizeof(buffer),
+
             "[ADC] Raw=%lu | SMA=%lu | "
-            "Window=%lu | Sum=%lu | "
+            "LED=%s | ON=%lu | OFF=%lu | "
             "RX=%lu | Processed=%lu | Samples=%lu | "
             "Pending=%lu | Drop=%lu | "
             "OVR=%lu | ERR=%lu\r\n",
@@ -276,11 +324,14 @@ int main() {
             static_cast<unsigned long>(
                 ldrFilteredRaw
             ),
+
+            headlightsEnabled ? "ON" : "OFF",
+
             static_cast<unsigned long>(
-                smaCount
+                headlightsOnCount
             ),
             static_cast<unsigned long>(
-                smaSum
+                headlightsOffCount
             ),
             static_cast<unsigned long>(
                 snapshot.samples
