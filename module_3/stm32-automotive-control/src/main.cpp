@@ -8,8 +8,6 @@ static void SystemClock_Config();
 static void UART2_Init();
 static void UART_Write(const char* text);
 static void StatusLED_Init();
-
-static void SystemClock_Config();
 static void Error_Handler();
 
 static constexpr uint16_t HEADLIGHTS_PIN = GPIO_PIN_12;
@@ -24,10 +22,12 @@ static void ADC1_Init();
 static TIM_HandleTypeDef htim5{};
 static TIM_HandleTypeDef htim2{};
 static TIM_HandleTypeDef htim3{};
+static TIM_HandleTypeDef htim4{};
 
 static void TIM5_Init();
 static void TIM2_Encoder_Init();
 static void TIM3_PWM_Init();
+static void TIM4_PWM_Init();
 
 extern "C" void SysTick_Handler() {
     HAL_IncTick();
@@ -59,6 +59,32 @@ static volatile uint32_t adcBufferDropCount = 0;
 
 static uint32_t adcProcessedCount = 0;
 static uint16_t adcProcessedRaw = 0;
+
+static volatile uint32_t potRaw = 0;
+static volatile uint32_t potSampleCount = 0;
+static volatile uint16_t potBuffer[ADC_BUFFER_SIZE]{};
+static volatile uint32_t potBufferHead = 0;
+static volatile uint32_t potBufferTail = 0;
+static volatile uint32_t potBufferDropCount = 0;
+static uint32_t potProcessedCount = 0;
+static uint32_t potLastProcessedTick = 0;
+static bool potFault = false;
+
+static constexpr uint32_t MOTOR_PWM_PSC = 99U;
+static constexpr uint32_t MOTOR_PWM_ARR = 999U;
+
+static constexpr uint32_t MOTOR_PWM_PERIOD_TICKS =
+    MOTOR_PWM_ARR + 1U;
+
+static constexpr uint32_t MOTOR_PWM_MIN_CCR = 0U;
+
+static constexpr uint32_t MOTOR_PWM_MAX_CCR =
+    MOTOR_PWM_PERIOD_TICKS;
+
+static_assert(
+    MOTOR_PWM_MAX_CCR <= 0xFFFFU,
+    "Motor PWM compare value exceeds TIM4 range"
+);
 
 // LDR Simple Moving Average filter
 
@@ -186,6 +212,44 @@ static bool ADC_BufferPop(uint16_t& sample) {
     return true;
 }
 
+static void POT_BufferPush(uint16_t sample) {
+    const uint32_t head = potBufferHead;
+
+    const uint32_t nextHead =
+        (head + 1U) & ADC_BUFFER_MASK;
+
+    if (nextHead == potBufferTail) {
+        ++potBufferDropCount;
+        return;
+    }
+
+    potBuffer[head] = sample;
+
+    potBufferHead = nextHead;
+}
+
+static bool POT_BufferPop(uint16_t& sample) {
+    const uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+
+    const uint32_t tail = potBufferTail;
+
+    if (tail == potBufferHead) {
+        __set_PRIMASK(primask);
+        return false;
+    }
+
+    sample = potBuffer[tail];
+
+    potBufferTail =
+        (tail + 1U) & ADC_BUFFER_MASK;
+
+    __set_PRIMASK(primask);
+
+    return true;
+}
+
 struct ADCSnapshot {
     uint32_t raw;
     uint32_t samples;
@@ -193,6 +257,10 @@ struct ADCSnapshot {
     uint32_t errors;
     uint32_t bufferDrops;
     uint32_t bufferPending;
+    uint32_t potRaw;
+    uint32_t potSamples;
+    uint32_t potDrops;
+    uint32_t potPending;
 };
 
 static ADCSnapshot ADC_GetSnapshot() {
@@ -208,7 +276,12 @@ static ADCSnapshot ADC_GetSnapshot() {
         adcBufferDropCount,
 
         (adcBufferHead - adcBufferTail)
-            & ADC_BUFFER_MASK
+            & ADC_BUFFER_MASK,
+
+        potRaw,
+        potSampleCount,
+        potBufferDropCount,
+        (potBufferHead - potBufferTail) & ADC_BUFFER_MASK
     };
 
     __set_PRIMASK(primask);
@@ -339,6 +412,102 @@ static bool Mirror_Update(int32_t encoderDelta) {
     return true;
 }
 
+static void Motor_SetCompare(uint32_t compare);
+
+// AC-S05.7: potentiometer filter and open-loop motor controller.
+static constexpr uint16_t POT_STOP_RAW = 16U;
+static constexpr uint16_t POT_START_RAW = 32U;
+static constexpr uint16_t POT_MAX_RAW = 4080U;
+static constexpr uint32_t MOTOR_MIN_RUNNING_CCR = 300U;
+static constexpr uint32_t MOTOR_STARTUP_CCR = 400U;
+static constexpr uint32_t MOTOR_MAX_OPERATING_CCR = 500U;
+static constexpr uint32_t MOTOR_BOOST_MS = 500U;
+static constexpr uint32_t POT_TIMEOUT_MS = 100U;
+static_assert(POT_STOP_RAW < POT_START_RAW && POT_START_RAW < POT_MAX_RAW);
+static_assert(MOTOR_MIN_RUNNING_CCR <= MOTOR_STARTUP_CCR &&
+              MOTOR_STARTUP_CCR <= MOTOR_MAX_OPERATING_CCR &&
+              MOTOR_MAX_OPERATING_CCR <= MOTOR_PWM_MAX_CCR);
+
+static uint16_t potWindow[SMA_WINDOW_SIZE]{};
+static uint32_t potIndex = 0, potCount = 0, potSum = 0;
+static uint16_t potFilteredRaw = 0;
+
+static void POT_FilterUpdate(uint16_t sample) {
+    potSum -= potWindow[potIndex];
+    potWindow[potIndex] = sample;
+    potSum += sample;
+    potIndex = (potIndex + 1U) & SMA_WINDOW_MASK;
+    if (potCount < SMA_WINDOW_SIZE) ++potCount;
+    potFilteredRaw = static_cast<uint16_t>(potSum / potCount);
+}
+
+enum class MotorState : uint8_t { Interlocked, Stopped, Starting, Running, Fault };
+static MotorState motorState = MotorState::Interlocked;
+static uint32_t motorStartTick = 0;
+static uint32_t motorTargetCompare = 0;
+static uint32_t motorAppliedCompare = 0;
+
+static const char* Motor_StateName() {
+    switch (motorState) {
+        case MotorState::Interlocked: return "INTERLOCKED";
+        case MotorState::Stopped: return "STOPPED";
+        case MotorState::Starting: return "STARTING";
+        case MotorState::Running: return "RUNNING";
+        case MotorState::Fault: return "FAULT";
+    }
+    return "UNKNOWN";
+}
+
+static uint32_t Motor_Map(uint16_t raw) {
+    if (raw <= POT_START_RAW) return MOTOR_MIN_RUNNING_CCR;
+    if (raw >= POT_MAX_RAW) return MOTOR_MAX_OPERATING_CCR;
+    return MOTOR_MIN_RUNNING_CCR +
+        (static_cast<uint32_t>(raw - POT_START_RAW) *
+         (MOTOR_MAX_OPERATING_CCR - MOTOR_MIN_RUNNING_CCR)) /
+        (POT_MAX_RAW - POT_START_RAW);
+}
+
+static void Motor_Apply(uint32_t compare) {
+    if (compare != motorAppliedCompare) {
+        Motor_SetCompare(compare);
+        motorAppliedCompare = compare;
+    }
+}
+
+static void Motor_Update(uint32_t now) {
+    if (potFault || (now - potLastProcessedTick >= POT_TIMEOUT_MS)) {
+        potFault = true;
+        motorState = MotorState::Fault;
+        motorTargetCompare = 0;
+        Motor_Apply(0);
+        return;
+    }
+    if (potCount < SMA_WINDOW_SIZE) return;
+    if (potFilteredRaw <= POT_STOP_RAW) {
+        motorState = MotorState::Stopped;
+        motorTargetCompare = 0;
+        Motor_Apply(0);
+        return;
+    }
+    if (motorState == MotorState::Interlocked) return;
+    if (motorState == MotorState::Stopped) {
+        if (potFilteredRaw < POT_START_RAW) return;
+        motorState = MotorState::Starting;
+        motorStartTick = now;
+    }
+    motorTargetCompare = Motor_Map(potFilteredRaw);
+    if (motorState == MotorState::Starting) {
+        if (now - motorStartTick >= MOTOR_BOOST_MS) {
+            motorState = MotorState::Running;
+        } else {
+            Motor_Apply(motorTargetCompare > MOTOR_STARTUP_CCR ?
+                        motorTargetCompare : MOTOR_STARTUP_CCR);
+            return;
+        }
+    }
+    Motor_Apply(motorTargetCompare);
+}
+
 int main() {
     if (HAL_Init() != HAL_OK) {
         Error_Handler();
@@ -352,14 +521,20 @@ int main() {
     TIM5_Init();
     TIM2_Encoder_Init();
     TIM3_PWM_Init();
+    TIM4_PWM_Init();
 
     UART_Write("\r\n");
     UART_Write("================================\r\n");
     UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S04.6 - Encoder-to-Servo Position Control\r\n");
+    UART_Write("AC-S05.7 - Potentiometer Motor Control\r\n");
     UART_Write("================================\r\n");
 
-    // Arm ADC for external triggering.
+    // Arm the injected group and enable JEOC interrupt.
+    if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    // Arm the regular group for external triggering.
     if (HAL_ADC_Start_IT(&hadc1) != HAL_OK) {
         Error_Handler();
     }
@@ -393,6 +568,19 @@ int main() {
         "Frequency=50 Hz | Pulse=1500 us\r\n"
     );
 
+    if (HAL_TIM_PWM_Start(
+            &htim4,
+            TIM_CHANNEL_1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    Motor_SetCompare(MOTOR_PWM_MIN_CCR);
+
+    UART_Write(
+        "[MOTOR] TIM4 PWM started | "
+        "Frequency=1000 Hz | Duty=0%\r\n"
+    );
+
     char buffer[256];
 
     std::snprintf(
@@ -418,6 +606,8 @@ int main() {
     uint32_t lastLedTick = lastLogTick;
     uint32_t lastSampleCount = 0;
 
+    potLastProcessedTick = HAL_GetTick();
+
     while (true) {
         const uint32_t now = HAL_GetTick();
 
@@ -435,6 +625,30 @@ int main() {
             }
 
             ++adcProcessedCount;
+        }
+
+        // Check acquisition health before accepting motor commands.
+        const ADCSnapshot health = ADC_GetSnapshot();
+        const uint32_t motorNow = HAL_GetTick();
+        if (health.errors != 0U || health.potDrops != 0U ||
+            motorNow - potLastProcessedTick >= POT_TIMEOUT_MS) {
+            potFault = true;
+        }
+        while (POT_BufferPop(sample)) {
+            POT_FilterUpdate(sample);
+            ++potProcessedCount;
+            potLastProcessedTick = HAL_GetTick();
+        }
+        const MotorState previousState = motorState;
+        Motor_Update(HAL_GetTick());
+        if (previousState != motorState) {
+            std::snprintf(buffer, sizeof(buffer),
+                "[MOTOR STATE] %s | Target=%lu | Applied=%lu | Tick=%lu\r\n",
+                Motor_StateName(),
+                static_cast<unsigned long>(motorTargetCompare),
+                static_cast<unsigned long>(motorAppliedCompare),
+                static_cast<unsigned long>(HAL_GetTick()));
+            UART_Write(buffer);
         }
 
         // Heartbeat task
@@ -507,6 +721,29 @@ int main() {
                 )
             );
 
+            UART_Write(buffer);
+
+            std::snprintf(
+                buffer,
+                sizeof(buffer),
+                "[POT] Raw=%lu | Regular=%lu | Injected=%lu | "
+                "SMA=%u | Processed=%lu | Pending=%lu | Drop=%lu\r\n",
+                static_cast<unsigned long>(snapshot.potRaw),
+                static_cast<unsigned long>(snapshot.samples),
+                static_cast<unsigned long>(snapshot.potSamples),
+                static_cast<unsigned int>(potFilteredRaw),
+                static_cast<unsigned long>(potProcessedCount),
+                static_cast<unsigned long>(snapshot.potPending),
+                static_cast<unsigned long>(snapshot.potDrops)
+            );
+
+            UART_Write(buffer);
+            std::snprintf(buffer, sizeof(buffer),
+                "[MOTOR] State=%s | Target=%lu | Applied=%lu | Tick=%lu\r\n",
+                Motor_StateName(),
+                static_cast<unsigned long>(motorTargetCompare),
+                static_cast<unsigned long>(motorAppliedCompare),
+                static_cast<unsigned long>(HAL_GetTick()));
             UART_Write(buffer);
         }
 
@@ -678,7 +915,7 @@ static void ADC1_Init() {
 
     GPIO_InitTypeDef gpio{};
 
-    gpio.Pin = GPIO_PIN_4;
+    gpio.Pin = GPIO_PIN_4 | GPIO_PIN_5;
     gpio.Mode = GPIO_MODE_ANALOG;
     gpio.Pull = GPIO_NOPULL;
 
@@ -725,6 +962,27 @@ static void ADC1_Init() {
     if (HAL_ADC_ConfigChannel(
             &hadc1,
             &channel) != HAL_OK) {
+        Error_Handler();
+    }
+
+    ADC_InjectionConfTypeDef injected{};
+
+    injected.InjectedChannel = ADC_CHANNEL_5;
+    injected.InjectedRank = ADC_INJECTED_RANK_1;
+    injected.InjectedSamplingTime = ADC_SAMPLETIME_84CYCLES;
+
+    injected.InjectedOffset = 0;
+    injected.InjectedNbrOfConversion = 1;
+
+    injected.InjectedDiscontinuousConvMode = DISABLE;
+    injected.AutoInjectedConv = ENABLE;
+
+    injected.ExternalTrigInjecConv = ADC_INJECTED_SOFTWARE_START;
+    injected.ExternalTrigInjecConvEdge =
+        ADC_EXTERNALTRIGINJECCONVEDGE_NONE;
+
+    if (HAL_ADCEx_InjectedConfigChannel(
+            &hadc1, &injected) != HAL_OK) {
         Error_Handler();
     }
 
@@ -853,6 +1111,22 @@ extern "C" void HAL_ADC_ErrorCallback(
     }
 }
 
+extern "C" void HAL_ADCEx_InjectedConvCpltCallback(
+    ADC_HandleTypeDef* hadc)
+{
+    if (hadc->Instance != ADC1) {
+        return;
+    }
+
+    potRaw = HAL_ADCEx_InjectedGetValue(
+        hadc,
+        ADC_INJECTED_RANK_1
+    );
+
+    ++potSampleCount;
+    POT_BufferPush(static_cast<uint16_t>(potRaw));
+}
+
 static void TIM3_PWM_Init() {
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_TIM3_CLK_ENABLE();
@@ -899,6 +1173,50 @@ static void TIM3_PWM_Init() {
     TIM3->EGR = TIM_EGR_UG;
 }
 
+static void TIM4_PWM_Init() {
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_TIM4_CLK_ENABLE();
+
+    GPIO_InitTypeDef gpio{};
+
+    gpio.Pin = GPIO_PIN_6;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_PULLDOWN;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    gpio.Alternate = GPIO_AF2_TIM4;
+
+    HAL_GPIO_Init(GPIOB, &gpio);
+
+    htim4.Instance = TIM4;
+    htim4.Init.Prescaler = MOTOR_PWM_PSC;
+    htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim4.Init.Period = MOTOR_PWM_ARR;
+    htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+
+    htim4.Init.AutoReloadPreload =
+        TIM_AUTORELOAD_PRELOAD_ENABLE;
+
+    if (HAL_TIM_PWM_Init(&htim4) != HAL_OK) {
+        Error_Handler();
+    }
+
+    TIM_OC_InitTypeDef oc{};
+
+    oc.OCMode = TIM_OCMODE_PWM1;
+    oc.Pulse = MOTOR_PWM_MIN_CCR;
+    oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+    oc.OCFastMode = TIM_OCFAST_DISABLE;
+
+    if (HAL_TIM_PWM_ConfigChannel(
+            &htim4,
+            &oc,
+            TIM_CHANNEL_1) != HAL_OK) {
+        Error_Handler();
+    }
+
+    TIM4->EGR = TIM_EGR_UG;
+}
+
 static void Servo_SetPulseWidthUs(uint16_t pulseUs) {
     if (pulseUs < SERVO_MIN_PULSE_US) {
         pulseUs = SERVO_MIN_PULSE_US;
@@ -915,8 +1233,26 @@ static void Servo_SetPulseWidthUs(uint16_t pulseUs) {
     );
 }
 
+static void Motor_SetCompare(uint32_t compare) {
+    if (compare > MOTOR_MAX_OPERATING_CCR) {
+        compare = MOTOR_MAX_OPERATING_CCR;
+    }
+
+    __HAL_TIM_SET_COMPARE(
+        &htim4,
+        TIM_CHANNEL_1,
+        compare
+    );
+}
+
 static void Error_Handler() {
     __disable_irq();
+
+    // Force motor output inactive if TIM4 is clocked.
+    if (__HAL_RCC_TIM4_IS_CLK_ENABLED()) {
+        TIM4->CCR1 = 0U;
+        TIM4->EGR = TIM_EGR_UG;
+    }
 
     while (true) {
         __NOP();
