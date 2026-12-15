@@ -1,14 +1,10 @@
 #include "stm32f4xx_hal.h"
 #include <cstdio>
-#include <cstring>
+#include "board/Stm32Clock.h"
+#include "board/Stm32Uart.h"
+#include "board/Stm32StatusLed.h"
+#include "board/Stm32ErrorHandler.h"
 
-static UART_HandleTypeDef huart2{};
-
-static void SystemClock_Config();
-static void UART2_Init();
-static void UART_Write(const char* text);
-static void StatusLED_Init();
-static void Error_Handler();
 
 static constexpr uint16_t HEADLIGHTS_PIN = GPIO_PIN_12;
 
@@ -29,9 +25,6 @@ static void TIM2_Encoder_Init();
 static void TIM3_PWM_Init();
 static void TIM4_PWM_Init();
 
-extern "C" void SysTick_Handler() {
-    HAL_IncTick();
-}
 
 // Diagnostic variables
 static volatile uint32_t adcRaw = 0;
@@ -510,12 +503,12 @@ static void Motor_Update(uint32_t now) {
 
 int main() {
     if (HAL_Init() != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
-    SystemClock_Config();
-    UART2_Init();
-    StatusLED_Init();
+    Stm32Clock::init();
+    Stm32Uart::init();
+    Stm32StatusLed::init();
     Headlights_Init();
     ADC1_Init();
     TIM5_Init();
@@ -523,33 +516,33 @@ int main() {
     TIM3_PWM_Init();
     TIM4_PWM_Init();
 
-    UART_Write("\r\n");
-    UART_Write("================================\r\n");
-    UART_Write("STM32 Automotive Control\r\n");
-    UART_Write("AC-S05.7 - Potentiometer Motor Control\r\n");
-    UART_Write("================================\r\n");
+    Stm32Uart::write("\r\n");
+    Stm32Uart::write("================================\r\n");
+    Stm32Uart::write("STM32 Automotive Control\r\n");
+    Stm32Uart::write("AC-S05.7 - Potentiometer Motor Control\r\n");
+    Stm32Uart::write("================================\r\n");
 
     // Arm the injected group and enable JEOC interrupt.
     if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     // Arm the regular group for external triggering.
     if (HAL_ADC_Start_IT(&hadc1) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     // Start hardware compare events.
     if (HAL_TIM_OC_Start(
             &htim5,
             TIM_CHANNEL_1) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     if (HAL_TIM_Encoder_Start(
         &htim2,
         TIM_CHANNEL_ALL) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
     
     Encoder_PositionInit();
@@ -558,12 +551,12 @@ int main() {
         &htim3,
         TIM_CHANNEL_1) != HAL_OK) {
 
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     Servo_SetPulseWidthUs(SERVO_NEUTRAL_PULSE_US);
 
-    UART_Write(
+    Stm32Uart::write(
         "[SERVO] TIM3 PWM started | "
         "Frequency=50 Hz | Pulse=1500 us\r\n"
     );
@@ -571,12 +564,12 @@ int main() {
     if (HAL_TIM_PWM_Start(
             &htim4,
             TIM_CHANNEL_1) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     Motor_SetCompare(MOTOR_PWM_MIN_CCR);
 
-    UART_Write(
+    Stm32Uart::write(
         "[MOTOR] TIM4 PWM started | "
         "Frequency=1000 Hz | Duty=0%\r\n"
     );
@@ -600,7 +593,7 @@ int main() {
             HAL_RCC_GetPCLK2Freq())
     );
 
-    UART_Write(buffer);
+    Stm32Uart::write(buffer);
 
     uint32_t lastLogTick = HAL_GetTick();
     uint32_t lastLedTick = lastLogTick;
@@ -648,17 +641,14 @@ int main() {
                 static_cast<unsigned long>(motorTargetCompare),
                 static_cast<unsigned long>(motorAppliedCompare),
                 static_cast<unsigned long>(HAL_GetTick()));
-            UART_Write(buffer);
+            Stm32Uart::write(buffer);
         }
 
         // Heartbeat task
         if ((now - lastLedTick) >= 500U) {
             lastLedTick = now;
 
-            HAL_GPIO_TogglePin(
-                GPIOC,
-                GPIO_PIN_13
-            );
+            Stm32StatusLed::toggle();
         }
 
         // Diagnostic logging task
@@ -721,7 +711,7 @@ int main() {
                 )
             );
 
-            UART_Write(buffer);
+            Stm32Uart::write(buffer);
 
             std::snprintf(
                 buffer,
@@ -737,14 +727,14 @@ int main() {
                 static_cast<unsigned long>(snapshot.potDrops)
             );
 
-            UART_Write(buffer);
+            Stm32Uart::write(buffer);
             std::snprintf(buffer, sizeof(buffer),
                 "[MOTOR] State=%s | Target=%lu | Applied=%lu | Tick=%lu\r\n",
                 Motor_StateName(),
                 static_cast<unsigned long>(motorTargetCompare),
                 static_cast<unsigned long>(motorAppliedCompare),
                 static_cast<unsigned long>(HAL_GetTick()));
-            UART_Write(buffer);
+            Stm32Uart::write(buffer);
         }
 
         const int32_t encoderDelta = Encoder_Update();
@@ -770,116 +760,12 @@ int main() {
                     )
                 );
 
-                UART_Write(buffer);
+                Stm32Uart::write(buffer);
             }
         }
     }
 }
 
-static void SystemClock_Config() {
-    __HAL_RCC_PWR_CLK_ENABLE();
-
-    __HAL_PWR_VOLTAGESCALING_CONFIG(
-        PWR_REGULATOR_VOLTAGE_SCALE1
-    );
-
-    RCC_OscInitTypeDef osc{};
-
-    osc.OscillatorType = RCC_OSCILLATORTYPE_HSI;
-    osc.HSIState = RCC_HSI_ON;
-    osc.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
-
-    osc.PLL.PLLState = RCC_PLL_ON;
-    osc.PLL.PLLSource = RCC_PLLSOURCE_HSI;
-    osc.PLL.PLLM = 8;
-    osc.PLL.PLLN = 100;
-    osc.PLL.PLLP = RCC_PLLP_DIV2;
-    osc.PLL.PLLQ = 5;
-
-    if (HAL_RCC_OscConfig(&osc) != HAL_OK) {
-        Error_Handler();
-    }
-
-    RCC_ClkInitTypeDef clk{};
-
-    clk.ClockType =
-        RCC_CLOCKTYPE_SYSCLK |
-        RCC_CLOCKTYPE_HCLK   |
-        RCC_CLOCKTYPE_PCLK1  |
-        RCC_CLOCKTYPE_PCLK2;
-
-    clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
-    clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
-    clk.APB1CLKDivider = RCC_HCLK_DIV2;
-    clk.APB2CLKDivider = RCC_HCLK_DIV1;
-
-    if (HAL_RCC_ClockConfig(
-            &clk, FLASH_LATENCY_3) != HAL_OK) {
-        Error_Handler();
-    }
-}
-
-static void UART2_Init() {
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-    __HAL_RCC_USART2_CLK_ENABLE();
-
-    GPIO_InitTypeDef gpio{};
-
-    gpio.Pin = GPIO_PIN_2 | GPIO_PIN_3;
-    gpio.Mode = GPIO_MODE_AF_PP;
-    gpio.Pull = GPIO_NOPULL;
-    gpio.Speed = GPIO_SPEED_FREQ_HIGH;
-    gpio.Alternate = GPIO_AF7_USART2;
-
-    HAL_GPIO_Init(GPIOA, &gpio);
-
-    huart2.Instance = USART2;
-    huart2.Init.BaudRate = 115200;
-    huart2.Init.WordLength = UART_WORDLENGTH_8B;
-    huart2.Init.StopBits = UART_STOPBITS_1;
-    huart2.Init.Parity = UART_PARITY_NONE;
-    huart2.Init.Mode = UART_MODE_TX_RX;
-    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
-
-    if (HAL_UART_Init(&huart2) != HAL_OK) {
-        Error_Handler();
-    }
-}
-
-static void UART_Write(const char* text) {
-    const auto length =
-        static_cast<uint16_t>(std::strlen(text));
-
-    if (HAL_UART_Transmit(
-            &huart2,
-            reinterpret_cast<const uint8_t*>(text),
-            length,
-            100) != HAL_OK) {
-        Error_Handler();
-    }
-}
-
-static void StatusLED_Init() {
-    __HAL_RCC_GPIOC_CLK_ENABLE();
-
-    // Set the initial output level before
-    // switching the pin to output mode.
-    HAL_GPIO_WritePin(
-        GPIOC,
-        GPIO_PIN_13,
-        GPIO_PIN_SET
-    );
-
-    GPIO_InitTypeDef gpio{};
-
-    gpio.Pin = GPIO_PIN_13;
-    gpio.Mode = GPIO_MODE_OUTPUT_PP;
-    gpio.Pull = GPIO_NOPULL;
-    gpio.Speed = GPIO_SPEED_FREQ_LOW;
-
-    HAL_GPIO_Init(GPIOC, &gpio);
-}
 
 static void Headlights_Init() {
     __HAL_RCC_GPIOB_CLK_ENABLE();
@@ -949,7 +835,7 @@ static void ADC1_Init() {
         ADC_EOC_SINGLE_CONV;
 
     if (HAL_ADC_Init(&hadc1) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     ADC_ChannelConfTypeDef channel{};
@@ -962,7 +848,7 @@ static void ADC1_Init() {
     if (HAL_ADC_ConfigChannel(
             &hadc1,
             &channel) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     ADC_InjectionConfTypeDef injected{};
@@ -983,7 +869,7 @@ static void ADC1_Init() {
 
     if (HAL_ADCEx_InjectedConfigChannel(
             &hadc1, &injected) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     HAL_NVIC_SetPriority(ADC_IRQn, 5, 0);
@@ -1005,7 +891,7 @@ static void TIM5_Init() {
         TIM_AUTORELOAD_PRELOAD_DISABLE;
 
     if (HAL_TIM_OC_Init(&htim5) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     TIM_OC_InitTypeDef oc{};
@@ -1019,7 +905,7 @@ static void TIM5_Init() {
             &htim5,
             &oc,
             TIM_CHANNEL_1) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 }
 
@@ -1065,7 +951,7 @@ static void TIM2_Encoder_Init() {
     encoder.IC2Filter = 15U;
 
     if (HAL_TIM_Encoder_Init(&htim2, &encoder) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     __HAL_TIM_SET_COUNTER(&htim2, 1000U);
@@ -1151,7 +1037,7 @@ static void TIM3_PWM_Init() {
         TIM_AUTORELOAD_PRELOAD_ENABLE;
 
     if (HAL_TIM_PWM_Init(&htim3) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     TIM_OC_InitTypeDef oc{};
@@ -1166,7 +1052,7 @@ static void TIM3_PWM_Init() {
             &oc,
             TIM_CHANNEL_1) != HAL_OK) {
 
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     // Transfer initial preload values before starting PWM.
@@ -1197,7 +1083,7 @@ static void TIM4_PWM_Init() {
         TIM_AUTORELOAD_PRELOAD_ENABLE;
 
     if (HAL_TIM_PWM_Init(&htim4) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     TIM_OC_InitTypeDef oc{};
@@ -1211,7 +1097,7 @@ static void TIM4_PWM_Init() {
             &htim4,
             &oc,
             TIM_CHANNEL_1) != HAL_OK) {
-        Error_Handler();
+        Stm32ErrorHandler::handle();
     }
 
     TIM4->EGR = TIM_EGR_UG;
@@ -1243,18 +1129,4 @@ static void Motor_SetCompare(uint32_t compare) {
         TIM_CHANNEL_1,
         compare
     );
-}
-
-static void Error_Handler() {
-    __disable_irq();
-
-    // Force motor output inactive if TIM4 is clocked.
-    if (__HAL_RCC_TIM4_IS_CLK_ENABLED()) {
-        TIM4->CCR1 = 0U;
-        TIM4->EGR = TIM_EGR_UG;
-    }
-
-    while (true) {
-        __NOP();
-    }
 }
