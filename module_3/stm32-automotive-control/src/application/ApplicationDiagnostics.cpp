@@ -1,4 +1,5 @@
 #include "ApplicationDiagnostics.h"
+#include "../config/FirmwareVersion.h"
 #include "HeadlightsController.h"
 #include "MirrorController.h"
 #include "../drivers/Stm32Adc.h"
@@ -14,11 +15,32 @@ uint32_t lastSampleCount = 0;
 }
 
 void logBanner() {
-    Stm32Uart::write("\r\n");
-    Stm32Uart::write("================================\r\n");
-    Stm32Uart::write("STM32 Automotive Control\r\n");
-    Stm32Uart::write("AC-S05.7 - Potentiometer Motor Control\r\n");
-    Stm32Uart::write("================================\r\n");
+    char buffer[256];
+
+    std::snprintf(
+        buffer,
+        sizeof(buffer),
+        "\r\n"
+        "================================================\r\n"
+        "%s\r\n"
+        "Firmware Version: %u.%u.%u\r\n"
+        "Target: %s\r\n"
+        "================================================\r\n",
+        FirmwareVersion::PRODUCT_NAME,
+        static_cast<unsigned int>(FirmwareVersion::MAJOR),
+        static_cast<unsigned int>(FirmwareVersion::MINOR),
+        static_cast<unsigned int>(FirmwareVersion::PATCH),
+        FirmwareVersion::TARGET_MCU
+    );
+
+    Stm32Uart::write(buffer);
+
+    Stm32Uart::write(
+        "Automatic Headlights\r\n"
+        "Mirror Adjustment\r\n"
+        "Motor Speed Control\r\n"
+        "================================================\r\n"
+    );
 }
 
 void logServoStarted() {
