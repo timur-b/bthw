@@ -1,6 +1,7 @@
 #include "MotorController.h"
 #include "stm32f4xx_hal.h"
 #include "../drivers/Stm32MotorPwm.h"
+#include "../utils/SmaFilter.h"
 
 namespace MotorController {
 namespace {
@@ -11,15 +12,6 @@ static bool potFault = false;
 // POT Simple Moving Average filter
 
 static constexpr uint32_t SMA_WINDOW_SIZE = 8U;
-
-static constexpr uint32_t SMA_WINDOW_MASK =
-    SMA_WINDOW_SIZE - 1U;
-
-static_assert(
-    SMA_WINDOW_SIZE >= 2U &&
-    (SMA_WINDOW_SIZE & SMA_WINDOW_MASK) == 0U,
-    "SMA window size must be a power of two"
-);
 
 // AC-S05.7: potentiometer filter and open-loop motor controller.
 static constexpr uint16_t POT_STOP_RAW = 16U;
@@ -33,18 +25,8 @@ static_assert(POT_STOP_RAW < POT_START_RAW && POT_START_RAW < POT_MAX_RAW);
 static_assert(MOTOR_MIN_RUNNING_CCR <= MOTOR_STARTUP_CCR &&
               MOTOR_STARTUP_CCR <= Stm32MotorPwm::MAX_OPERATING_COMPARE);
 
-static uint16_t potWindow[SMA_WINDOW_SIZE]{};
-static uint32_t potIndex = 0, potCount = 0, potSum = 0;
+static SmaFilter<SMA_WINDOW_SIZE> potFilter;
 static uint16_t potFilteredRaw = 0;
-
-static void POT_FilterUpdate(uint16_t sample) {
-    potSum -= potWindow[potIndex];
-    potWindow[potIndex] = sample;
-    potSum += sample;
-    potIndex = (potIndex + 1U) & SMA_WINDOW_MASK;
-    if (potCount < SMA_WINDOW_SIZE) ++potCount;
-    potFilteredRaw = static_cast<uint16_t>(potSum / potCount);
-}
 
 static MotorState motorState = MotorState::Interlocked;
 static uint32_t motorStartTick = 0;
@@ -77,7 +59,7 @@ void checkHealth(uint32_t errors, uint32_t drops, uint32_t now) {
     }
 }
 void processSample(uint16_t sample) {
-    POT_FilterUpdate(sample);
+    potFilteredRaw = potFilter.update(sample);
     ++potProcessedCount;
     potLastProcessedTick = HAL_GetTick();
 }
@@ -89,7 +71,7 @@ void update(uint32_t now) {
         Motor_Apply(0);
         return;
     }
-    if (potCount < SMA_WINDOW_SIZE) return;
+    if (!potFilter.ready()) return;
     if (potFilteredRaw <= POT_STOP_RAW) {
         motorState = MotorState::Stopped;
         motorTargetCompare = 0;

@@ -1,4 +1,6 @@
 #include "Stm32Adc.h"
+#include "../utils/Stm32CriticalSection.h"
+#include "../utils/IsrRingBuffer.h"
 #include "../board/Stm32ErrorHandler.h"
 #include "stm32f4xx_hal.h"
 
@@ -19,62 +21,11 @@ static volatile uint32_t adcOverrunCount = 0;
 static volatile uint32_t adcErrorCount = 0;
 
 static constexpr uint32_t ADC_BUFFER_SIZE = 32U;
-
-static constexpr uint32_t ADC_BUFFER_MASK =
-    ADC_BUFFER_SIZE - 1U;
-
-static_assert(
-    ADC_BUFFER_SIZE >= 2U &&
-    (ADC_BUFFER_SIZE & ADC_BUFFER_MASK) == 0U,
-    "ADC buffer size must be a power of two"
-);
-
-static volatile uint16_t adcBuffer[ADC_BUFFER_SIZE]{};
-
-static volatile uint32_t adcBufferHead = 0;
-static volatile uint32_t adcBufferTail = 0;
-
-static volatile uint32_t adcBufferDropCount = 0;
-
+static IsrRingBuffer<ADC_BUFFER_SIZE> adcBuffer;
 
 static volatile uint32_t potRaw = 0;
 static volatile uint32_t potSampleCount = 0;
-static volatile uint16_t potBuffer[ADC_BUFFER_SIZE]{};
-static volatile uint32_t potBufferHead = 0;
-static volatile uint32_t potBufferTail = 0;
-static volatile uint32_t potBufferDropCount = 0;
-
-static void ADC_BufferPush(uint16_t sample) {
-    const uint32_t head = adcBufferHead;
-
-    const uint32_t nextHead =
-        (head + 1U) & ADC_BUFFER_MASK;
-
-    if (nextHead == adcBufferTail) {
-        ++adcBufferDropCount;
-        return;
-    }
-
-    adcBuffer[head] = sample;
-
-    adcBufferHead = nextHead;
-}
-
-static void POT_BufferPush(uint16_t sample) {
-    const uint32_t head = potBufferHead;
-
-    const uint32_t nextHead =
-        (head + 1U) & ADC_BUFFER_MASK;
-
-    if (nextHead == potBufferTail) {
-        ++potBufferDropCount;
-        return;
-    }
-
-    potBuffer[head] = sample;
-
-    potBufferHead = nextHead;
-}
+static IsrRingBuffer<ADC_BUFFER_SIZE> potBuffer;
 
 static void ADC1_Init() {
     __HAL_RCC_GPIOA_CLK_ENABLE();
@@ -217,71 +168,30 @@ void start() {
 }
 
 bool popLdr(uint16_t& sample) {
-    const uint32_t primask = __get_PRIMASK();
-
-    __disable_irq();
-
-    const uint32_t tail = adcBufferTail;
-
-    if (tail == adcBufferHead) {
-        __set_PRIMASK(primask);
-        return false;
-    }
-
-    sample = adcBuffer[tail];
-
-    adcBufferTail =
-        (tail + 1U) & ADC_BUFFER_MASK;
-
-    __set_PRIMASK(primask);
-
-    return true;
+    return adcBuffer.pop(sample);
 }
 
 bool popPot(uint16_t& sample) {
-    const uint32_t primask = __get_PRIMASK();
-
-    __disable_irq();
-
-    const uint32_t tail = potBufferTail;
-
-    if (tail == potBufferHead) {
-        __set_PRIMASK(primask);
-        return false;
-    }
-
-    sample = potBuffer[tail];
-
-    potBufferTail =
-        (tail + 1U) & ADC_BUFFER_MASK;
-
-    __set_PRIMASK(primask);
-
-    return true;
+    return potBuffer.pop(sample);
 }
 
 ADCSnapshot snapshot() {
-    const uint32_t primask = __get_PRIMASK();
-
-    __disable_irq();
+    const Stm32CriticalSection criticalSection;
 
     const ADCSnapshot snapshot{
         adcRaw,
         adcSampleCount,
         adcOverrunCount,
         adcErrorCount,
-        adcBufferDropCount,
+        adcBuffer.dropsUnsafe(),
 
-        (adcBufferHead - adcBufferTail)
-            & ADC_BUFFER_MASK,
+        adcBuffer.pendingUnsafe(),
 
         potRaw,
         potSampleCount,
-        potBufferDropCount,
-        (potBufferHead - potBufferTail) & ADC_BUFFER_MASK
+        potBuffer.dropsUnsafe(),
+        potBuffer.pendingUnsafe()
     };
-
-    __set_PRIMASK(primask);
 
     return snapshot;
 }
@@ -308,7 +218,7 @@ extern "C" void HAL_ADC_ConvCpltCallback(
 
     ++Stm32Adc::adcSampleCount;
 
-    Stm32Adc::ADC_BufferPush(sample);
+    Stm32Adc::adcBuffer.pushFromIsr(sample);
 }
 
 extern "C" void HAL_ADC_ErrorCallback(
@@ -341,5 +251,5 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(
     );
 
     ++Stm32Adc::potSampleCount;
-    Stm32Adc::POT_BufferPush(static_cast<uint16_t>(Stm32Adc::potRaw));
+    Stm32Adc::potBuffer.pushFromIsr(static_cast<uint16_t>(Stm32Adc::potRaw));
 }
